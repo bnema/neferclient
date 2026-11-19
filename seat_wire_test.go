@@ -526,3 +526,71 @@ func TestSeatModifiersChanged(t *testing.T) {
 		0,
 	}, got)
 }
+
+func modsFrame(kb, serial, depressed, locked, group uint32) []byte {
+	b := appendU32(appendU32(appendU32(nil, serial), depressed), 0)
+	return frame(kb, 4, appendU32(appendU32(b, locked), group))
+}
+
+// TestSeatModifiersClearedOnKeyboardDrop: losing the keyboard reports 0 and a
+// new keyboard does not inherit the old mask.
+func TestSeatModifiersClearedOnKeyboardDrop(t *testing.T) {
+	c, srv, peer, _ := seatSetup(t)
+	_, kb := peer.ids()
+	var got []neferclient.Modifiers
+	h := neferclientmocks.NewMockHandler(t)
+	h.EXPECT().ModifiersChanged(mock.Anything).Run(func(m neferclient.Modifiers) { got = append(got, m) }).Return()
+
+	peer.keymap(kb, 1)
+	srv.write(modsFrame(kb, 1, 0, 2, 0)) // Caps Lock
+	require.NoError(t, c.Roundtrip())
+	dispatchUntil(t, c, h, func() bool { return len(got) >= 1 })
+
+	peer.capabilities(1) // keyboard removed
+	require.NoError(t, c.Roundtrip())
+	dispatchUntil(t, c, h, func() bool { return len(got) >= 2 })
+	require.Equal(t, []neferclient.Modifiers{neferclient.ModCapsLock, 0}, got)
+
+	peer.capabilities(3) // a new keyboard
+	require.NoError(t, c.Roundtrip())
+	require.NoError(t, c.Dispatch(h))
+	require.NoError(t, c.Roundtrip())
+	_, kb = peer.ids()
+	peer.keymap(kb, 1) // a stale mask would make this report Caps Lock again
+	require.NoError(t, c.Roundtrip())
+	require.NoError(t, c.Dispatch(h))
+	require.NoError(t, c.Roundtrip())
+	require.NoError(t, c.Dispatch(h))
+	require.Equal(t, []neferclient.Modifiers{neferclient.ModCapsLock, 0}, got)
+}
+
+// TestSeatModifiersGroupOnlyAndKeyOrder: a group-only change is not reported;
+// for the Caps Lock key, Key carries the old modifiers and ModifiersChanged
+// follows.
+func TestSeatModifiersGroupOnlyAndKeyOrder(t *testing.T) {
+	c, srv, peer, s := seatSetup(t)
+	_, kb := peer.ids()
+	var calls []string
+	var keyMods []neferclient.Modifiers
+	h := neferclientmocks.NewMockHandler(t)
+	h.EXPECT().KeyboardFocus(mock.Anything, mock.Anything).Return()
+	h.EXPECT().Key(mock.Anything).Run(func(ev *neferclient.KeyEvent) {
+		calls = append(calls, "key")
+		keyMods = append(keyMods, ev.Modifiers)
+	}).Return()
+	h.EXPECT().ModifiersChanged(mock.Anything).Run(func(m neferclient.Modifiers) {
+		require.Equal(t, neferclient.ModCapsLock, m)
+		calls = append(calls, "mods")
+	}).Return()
+
+	peer.keymap(kb, 1)
+	peer.keyboardEnter(kb, s.SurfaceObjectID())
+	srv.write(modsFrame(kb, 1, 0, 0, 1)) // group only
+	srv.write(peer.key(kb, 58, 1))       // Caps Lock press
+	srv.write(modsFrame(kb, 2, 0, 2, 1)) // Caps Lock locked
+	require.NoError(t, c.Roundtrip())
+	dispatchUntil(t, c, h, func() bool { return len(calls) >= 2 })
+	require.NoError(t, c.Dispatch(h))
+	require.Equal(t, []string{"key", "mods"}, calls)
+	require.Equal(t, []neferclient.Modifiers{0}, keyMods)
+}

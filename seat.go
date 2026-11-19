@@ -369,6 +369,13 @@ func (s *Seat) dropKeyboard(h Handler) {
 	} else if s.kb != nil {
 		s.kb.setFocus(false)
 	}
+	if kb := s.kb; kb != nil {
+		before := kb.mods
+		kb.clearMask()
+		if before != 0 {
+			h.ModifiersChanged(kb.mods)
+		}
+	}
 }
 
 func (s *Seat) newPointer() error {

@@ -211,6 +211,18 @@ func (k *keyboard) setMask(depressed, latched, locked, group uint32) error {
 	return nil
 }
 
+// clearMask forgets the compositor's modifier mask, so a later keyboard does
+// not inherit it, and zeroes the xkb state mask.
+func (k *keyboard) clearMask() {
+	k.lastMask, k.haveMask = [6]uint32{}, false
+	if k.state == nil {
+		k.mods, k.group = 0, 0
+		return
+	}
+	_, _ = k.state.UpdateMask(0, 0, 0, 0, 0, 0)
+	k.refresh()
+}
+
 // refresh recomputes the cached modifiers and layout from the xkb state. Both
 // only change when the mask does, so keys do not query them.
 func (k *keyboard) refresh() {

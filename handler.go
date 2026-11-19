@@ -82,7 +82,8 @@ type Handler interface {
 	// a state already active when a surface gains focus is reported. The
 	// compositor sends modifiers after the key that changes them, so for that
 	// key this call follows its [Handler.Key] call, whose ev.Modifiers still
-	// holds the previous value. Focus loss does not reset the value.
+	// holds the previous value. Focus loss keeps the value; losing the keyboard
+	// (seat capability removed or seat released) reports 0 when it was not 0.
 	ModifiersChanged(mods Modifiers)
 }
 
