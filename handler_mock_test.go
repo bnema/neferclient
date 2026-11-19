@@ -448,6 +448,46 @@ func (_c *MockHandler_Locked_Call) RunAndReturn(run func()) *MockHandler_Locked_
 	return _c
 }
 
+// ModifiersChanged provides a mock function for the type MockHandler
+func (_mock *MockHandler) ModifiersChanged(mods Modifiers) {
+	_mock.Called(mods)
+	return
+}
+
+// MockHandler_ModifiersChanged_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'ModifiersChanged'
+type MockHandler_ModifiersChanged_Call struct {
+	*mock.Call
+}
+
+// ModifiersChanged is a helper method to define mock.On call
+//   - mods Modifiers
+func (_e *MockHandler_Expecter) ModifiersChanged(mods any) *MockHandler_ModifiersChanged_Call {
+	return &MockHandler_ModifiersChanged_Call{Call: _e.mock.On("ModifiersChanged", mods)}
+}
+
+func (_c *MockHandler_ModifiersChanged_Call) Run(run func(mods Modifiers)) *MockHandler_ModifiersChanged_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 Modifiers
+		if args[0] != nil {
+			arg0 = args[0].(Modifiers)
+		}
+		run(
+			arg0,
+		)
+	})
+	return _c
+}
+
+func (_c *MockHandler_ModifiersChanged_Call) Return() *MockHandler_ModifiersChanged_Call {
+	_c.Call.Return()
+	return _c
+}
+
+func (_c *MockHandler_ModifiersChanged_Call) RunAndReturn(run func(mods Modifiers)) *MockHandler_ModifiersChanged_Call {
+	_c.Run(run)
+	return _c
+}
+
 // OutputAdded provides a mock function for the type MockHandler
 func (_mock *MockHandler) OutputAdded(out *Output) {
 	_mock.Called(out)

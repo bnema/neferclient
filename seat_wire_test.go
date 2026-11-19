@@ -489,3 +489,40 @@ func TestAllocPointer(t *testing.T) {
 	require.Greater(t, h.pointers, before)
 	require.Zero(t, h.errs)
 }
+
+// TestSeatModifiersChanged: a modifiers event that changes the effective
+// modifiers is reported once; an identical mask is not; a mask received
+// before the keymap is reported when the keymap arrives.
+func TestSeatModifiersChanged(t *testing.T) {
+	c, srv, peer, _ := seatSetup(t)
+	_, kb := peer.ids()
+	mods := func(serial, depressed, locked uint32) []byte {
+		b := appendU32(appendU32(appendU32(nil, serial), depressed), 0)
+		return frame(kb, 4, appendU32(appendU32(b, locked), 0))
+	}
+	var got []neferclient.Modifiers
+	h := neferclientmocks.NewMockHandler(t)
+	h.EXPECT().ModifiersChanged(mock.Anything).Run(func(m neferclient.Modifiers) { got = append(got, m) }).Return()
+
+	srv.write(mods(1, 0, 2)) // Caps Lock (xkb Lock = 1<<1) before any keymap
+	require.NoError(t, c.Roundtrip())
+	require.NoError(t, c.Dispatch(h))
+	require.Empty(t, got, "no keymap: nothing to report yet")
+
+	peer.keymap(kb, 1)
+	require.NoError(t, c.Roundtrip())
+	dispatchUntil(t, c, h, func() bool { return len(got) >= 1 })
+	require.Equal(t, []neferclient.Modifiers{neferclient.ModCapsLock}, got)
+
+	srv.write(mods(2, 0, 2)) // identical: no call
+	srv.write(mods(3, 1, 2)) // Shift held too
+	srv.write(mods(4, 0, 0)) // all released
+	require.NoError(t, c.Roundtrip())
+	dispatchUntil(t, c, h, func() bool { return len(got) >= 3 })
+	require.NoError(t, c.Dispatch(h))
+	require.Equal(t, []neferclient.Modifiers{
+		neferclient.ModCapsLock,
+		neferclient.ModCapsLock | neferclient.ModShift,
+		0,
+	}, got)
+}

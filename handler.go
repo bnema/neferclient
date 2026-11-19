@@ -75,6 +75,15 @@ type Handler interface {
 	// installed [SecretBuffer]; count is its length in code points. It is
 	// called after the [Handler.Key] call of that key.
 	SecretChanged(count int)
+	// ModifiersChanged reports the new effective modifiers (including the
+	// lock modifiers such as [ModCapsLock]) whenever they differ from the
+	// value last computed. It fires after a wl_keyboard.modifiers event or a
+	// keymap replacement that changes them, regardless of keyboard focus, so
+	// a state already active when a surface gains focus is reported. The
+	// compositor sends modifiers after the key that changes them, so for that
+	// key this call follows its [Handler.Key] call, whose ev.Modifiers still
+	// holds the previous value. Focus loss does not reset the value.
+	ModifiersChanged(mods Modifiers)
 }
 
 // NopHandler implements every Handler method as a no-op. Embed it in a handler
@@ -100,3 +109,4 @@ func (NopHandler) Pointer(*PointerEvent)         {}
 func (NopHandler) Key(*KeyEvent)                 {}
 func (NopHandler) KeyboardFocus(SurfaceID, bool) {}
 func (NopHandler) SecretChanged(int)             {}
+func (NopHandler) ModifiersChanged(Modifiers)    {}

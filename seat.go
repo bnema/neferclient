@@ -565,8 +565,12 @@ func (s *Seat) applyKeyboard(ev *event, h Handler) {
 			h.Error(fmt.Errorf("neferclient: unsupported keymap format %d or size %d", ev.a, ev.flags))
 			return
 		}
+		before := kb.mods
 		if err := kb.replaceFD(fd, int(ev.flags)); err != nil {
 			h.Error(fmt.Errorf("neferclient: keymap: %w", err))
+		}
+		if kb.mods != before {
+			h.ModifiersChanged(kb.mods)
 		}
 	case evKbEnter:
 		sf := s.c.surfaceByObject(ev.global)
@@ -599,8 +603,12 @@ func (s *Seat) applyKeyboard(ev *event, h Handler) {
 			s.deliverKey(ke, h)
 		}
 	case evKbModifiers:
+		before := kb.mods
 		if err := kb.setMask(ev.flags, uint32(ev.dev), uint32(ev.dev>>32), uint32(ev.a)); err != nil {
 			h.Error(err)
+		}
+		if kb.mods != before {
+			h.ModifiersChanged(kb.mods)
 		}
 	case evKbRepeat:
 		kb.setRepeat(ev.a, ev.b)
