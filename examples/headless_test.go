@@ -23,9 +23,11 @@ import (
 // headless in an isolated runtime directory, and are skipped unless
 // NEFERCLIENT_HEADLESS names its binary. The lock example only ever talks to
 // that nested compositor: the child environment is stripped of the caller's
-// session variables, and the socket is checked to be absolute (an absolute
-// WAYLAND_DISPLAY is how the example finds it). Never point these tests at a
-// real session.
+// session variables, and the session's Wayland display must be a bare socket
+// name and its control socket must live inside the test's own runtime
+// directory, so WAYLAND_DISPLAY is an absolute path into that directory (an
+// absolute WAYLAND_DISPLAY is how the example finds it). Never point these
+// tests at a real session.
 
 var envDrop = []string{"DISPLAY=", "WAYLAND_DISPLAY=", "WAYLAND_SOCKET=", "NOTIFY_SOCKET=", "DBUS_SESSION_BUS_ADDRESS=",
 	"XDG_RUNTIME_DIR=", "XDG_CONFIG_HOME=", "XDG_DATA_HOME=", "XDG_STATE_HOME=", "XDG_SESSION_", "XDG_VTNR=", "XDG_SEAT=",
@@ -102,8 +104,14 @@ func startHeadless(t *testing.T) *compositor {
 			b, _ := os.ReadFile(logPath)
 			t.Logf("neferwl log:\n%s", b)
 		}
-		_, _ = c.run(context.Background(), "session", "rm", c.id)
-		killLeftovers(dirs["run"])
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if out, err := c.run(ctx, "session", "rm", c.id); err != nil && !strings.Contains(string(out), "is not live") {
+			t.Errorf("session rm: %v: %s", err, out)
+		}
+		if pids := killLeftovers(dirs["run"]); len(pids) > 0 {
+			t.Errorf("killed leftover processes %v", pids)
+		}
 	})
 	out, err := c.run(context.Background(), "session", "new", "--id", c.id, "--size", "640x480", "--ttl", "60s",
 		"--", "--no-xwayland", "--no-terminal")
@@ -113,10 +121,10 @@ func startHeadless(t *testing.T) *compositor {
 	if ready.Wayland == "" || ready.Control == "" {
 		t.Fatalf("incomplete readiness: %s", out)
 	}
-	c.socket = filepath.Join(dirs["run"], ready.Wayland)
-	if !filepath.IsAbs(c.socket) {
-		t.Fatalf("socket %q is not absolute", c.socket)
+	if filepath.Base(ready.Wayland) != ready.Wayland || !strings.HasPrefix(ready.Control, dirs["run"]+"/") {
+		t.Fatalf("session is not inside the isolated runtime directory %q: %s", dirs["run"], out)
 	}
+	c.socket = filepath.Join(dirs["run"], ready.Wayland)
 	if info, err := os.Stat(c.socket); err != nil || info.Mode()&os.ModeSocket == 0 {
 		t.Fatalf("no Wayland socket at %q: %v", c.socket, err)
 	}
@@ -130,8 +138,10 @@ func lastLine(b []byte) []byte {
 }
 
 // killLeftovers kills any process still holding the isolated runtime
-// directory in its environment, in case session rm could not stop it.
-func killLeftovers(run string) {
+// directory in its environment, in case session rm could not stop it, and
+// returns their PIDs.
+func killLeftovers(run string) []int {
+	var killed []int
 	procs, _ := filepath.Glob("/proc/[0-9]*/environ")
 	for _, p := range procs {
 		b, err := os.ReadFile(p)
@@ -140,9 +150,12 @@ func killLeftovers(run string) {
 		}
 		var pid int
 		if _, err := fmt.Sscanf(p, "/proc/%d/environ", &pid); err == nil && pid != os.Getpid() {
-			_ = syscall.Kill(pid, syscall.SIGKILL)
+			if syscall.Kill(pid, syscall.SIGKILL) == nil {
+				killed = append(killed, pid)
+			}
 		}
 	}
+	return killed
 }
 
 // run runs a neferwl command in the isolated environment.
@@ -281,13 +294,13 @@ func TestHeadlessLayerInputRegion(t *testing.T) {
 	must(t, err)
 	var stderr syncBuffer
 	cmd.Stderr = &stderr
+	c.control(t, "shot", "--every-frame", "--dir", c.shots)
 	must(t, cmd.Start())
 	t.Cleanup(func() { cancel(); _ = cmd.Wait() })
 	expect, _ := lineReader(ctx, t, stdout, nil, &stderr)
 
 	// The region is committed with the first buffer, so once the button is
 	// visible in a screenshot the compositor knows it.
-	c.control(t, "shot", "--every-frame", "--dir", c.shots)
 	waitButton(t, c, stderr.String)
 	c.control(t, "shot", "--stop")
 
@@ -326,7 +339,7 @@ func TestHeadlessLock(t *testing.T) {
 	expect, lines := lineReader(ctx, t, stdout, &all, &stderr)
 	expect("locked")
 	expect("focused") // the keyboard reached a lock surface: typing is safe
-	unlocked := t.Run("unlock", func(t *testing.T) {
+	t.Run("unlock", func(t *testing.T) {
 		// Remove this skip once NeferWL has a test input route during a lock.
 		t.Skip("NeferWL refuses control input while locked (docs/control.md Security); no test input route during a lock")
 		// Only the nested compositor receives this input; it types into the
@@ -342,9 +355,9 @@ func TestHeadlessLock(t *testing.T) {
 			t.Fatal("the typed text appears in the program output")
 		}
 	})
-	if !unlocked || t.Failed() {
-		// Still locked: stop the session (quit is accepted while locked).
-		out, err := c.run(context.Background(), "session", "rm", c.id)
-		must(t, err, "session rm: ", string(out))
-	}
+	// Stop the session; quit is accepted even while it is locked.
+	rmCtx, rmCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer rmCancel()
+	out, err := c.run(rmCtx, "session", "rm", c.id)
+	must(t, err, "session rm: ", string(out))
 }
