@@ -25,3 +25,13 @@ packages:
           dir: .
           pkgname: neferclient
           filename: surface_mock_test.go
+  bnema.dev/neferclient/gui:
+    config:
+      dir: gui
+      pkgname: gui
+      filename: '{{.InterfaceName | snakecase}}_mock_test.go'
+    interfaces:
+      wlSurface:
+      fdWatcher:
+      cursorSetter:
+      renderer:
