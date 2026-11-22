@@ -13,7 +13,7 @@ A Wayland client toolkit library for Go: connection, outputs, surface roles, sea
 
 ## Usage
 
-The library does not render. The `examples` module pairs it with [NeferGUI](https://github.com/bnema/nefergui) (a pure graphics library with no Wayland code); the two never import each other, and the examples copy plain fields between them. The loop runs on one owner goroutine:
+The core package does not render. The `gui` subpackage hosts a [NeferGUI](https://github.com/bnema/nefergui) view on a surface: it builds the renderer from dmabuf feedback, presents on frame callbacks, releases buffers and forwards input and the cursor. Programs that do not import `gui` build without NeferGUI. The loop runs on one owner goroutine:
 
 ```go
 conn, err := neferclient.Connect(ctx, "")
@@ -25,18 +25,28 @@ surf, err := conn.NewLayerSurface(neferclient.LayerConfig{Level: neferclient.Lay
 if err != nil {
 	return fmt.Errorf("layer surface: %w", err)
 }
+s := gui.NewSurface(conn, surf, gui.Config{InputRegion: true}, &model, view)
+defer s.Close()
+router := gui.NewRouter(app) // app: a neferclient.Handler for the events no surface takes
+router.Add(s)
 for {
 	select {
 	case <-conn.Wake():
-		if err := conn.Dispatch(handler); err != nil { // Configure, FeedbackDone, Frame, Pointer, Key, FDReady...
+		if err := conn.Dispatch(router); err != nil {
 			return fmt.Errorf("dispatch: %w", err)
 		}
+	case <-s.Wake(): // the renderer has work (animations, async results)
+	case <-s.Timer(): // a frame waits for a buffer or an animation deadline
 	case <-ctx.Done():
 		return nil
 	}
-	// render with NeferGUI, then surf.ImportBuffer / surf.ImportTimeline / surf.Present
+	if err := s.Draw(); err != nil {
+		return fmt.Errorf("draw: %w", err)
+	}
 }
 ```
+
+`gui.Config` hooks (`OnPointer`, `OnKey`, `OnInput`) let the app see or consume events first; `Surface.SetZoom` scales the view. Hosted surfaces watch their release eventfds under ids with the surface ID in the high 32 bits, so ids an app passes to `Conn.WatchFD` itself must fit in 32 bits: `Router` sends those to the app and drops unknown high-bit ids. Apps with their own build path can use the converters (`gui.PointerInput`, `gui.KeyInput`, `gui.Cursor`, ...) alone.
 
 ### Popups
 
