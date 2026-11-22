@@ -64,33 +64,51 @@ const (
 	PointerLeave
 	PointerMotion
 	PointerButton
-	// PointerAxis is a scroll step on Axis. DX or DY carry the continuous
-	// value in logical pixels; Value120 carries the wheel value in 1/120 of a
-	// notch. A compositor can send both for one physical step: use one.
+	// PointerAxis is all the scroll data of one wl_pointer frame: DX, DY,
+	// Value120X, Value120Y, Source, StopX, StopY and Time. A frame that only
+	// ends a scroll sequence has zero deltas and StopX or StopY set.
 	PointerAxis
-	// PointerAxisStop ends a scroll sequence on Axis.
-	PointerAxisStop
 )
 
-// Scroll axes of [PointerEvent.Axis].
+// Scroll axes of wl_pointer.axis.
 const (
 	AxisVertical   = 0
 	AxisHorizontal = 1
+)
+
+// AxisSource is the device kind behind a [PointerAxis] event, mirroring
+// wl_pointer.axis_source.
+type AxisSource uint8
+
+const (
+	AxisSourceUnknown    AxisSource = iota // not sent (seat version < 5, or omitted)
+	AxisSourceWheel                        // discrete wheel steps
+	AxisSourceFinger                       // touchpad: a stop follows the lift
+	AxisSourceContinuous                   // continuous device without a stop
+	AxisSourceWheelTilt                    // sideways wheel tilt
 )
 
 // PointerEvent is one pointer event over a surface of the connection. X and Y
 // are surface-local logical pixels (already logical: never divide by scale)
 // and hold the latest position for every kind.
 type PointerEvent struct {
-	Surface  SurfaceID
-	Kind     PointerKind
-	X, Y     float64
-	DX, DY   float64 // PointerAxis: continuous scroll value
-	Button   uint32  // PointerButton: evdev button code
-	Pressed  bool    // PointerButton
-	Axis     uint32  // PointerAxis, PointerAxisStop: AxisVertical or AxisHorizontal
-	Value120 int32   // PointerAxis: wheel value in 1/120 notches
-	Serial   uint32  // PointerEnter, PointerButton: the event serial (popup grabs, activation)
+	Surface SurfaceID
+	Kind    PointerKind
+	X, Y    float64
+	DX, DY  float64 // PointerAxis: continuous scroll value in logical pixels, summed over the frame
+	Button  uint32  // PointerButton: evdev button code
+	Pressed bool    // PointerButton
+
+	// PointerAxis: wheel value in 1/120 notches per axis, summed over the
+	// frame (seat version >= 8). A wheel sends both this and DX/DY: use one.
+	Value120X, Value120Y int32
+	Source               AxisSource // PointerAxis
+	StopX, StopY         bool       // PointerAxis: the scroll sequence on that axis ended
+	// Time is the compositor timestamp in milliseconds of PointerMotion,
+	// PointerButton and PointerAxis (the latest axis or stop in the frame).
+	// Only differences between timestamps are meaningful.
+	Time   uint32
+	Serial uint32 // PointerEnter, PointerButton: the event serial (popup grabs, activation)
 }
 
 // KeyEvent is one key press, repeat or release.
@@ -397,13 +415,52 @@ func (s *Seat) newPointer() error {
 		post(&event{kind: evPtrEnter, global: surf, serial: serial, a: int32(x), b: int32(y)})
 	})
 	p.OnLeave(func(_, surf uint32) { post(&event{kind: evPtrLeave, global: surf}) })
-	p.OnMotion(func(_ uint32, x, y wl.Fixed) { post(&event{kind: evPtrMotion, a: int32(x), b: int32(y)}) })
-	p.OnButton(func(serial, _, button, state uint32) {
-		post(&event{kind: evPtrButton, serial: serial, flags: button, a: int32(state)})
+	p.OnMotion(func(t uint32, x, y wl.Fixed) { post(&event{kind: evPtrMotion, id: t, a: int32(x), b: int32(y)}) })
+	p.OnButton(func(serial, t, button, state uint32) {
+		post(&event{kind: evPtrButton, id: t, serial: serial, flags: button, a: int32(state)})
 	})
-	p.OnAxis(func(_, axis uint32, v wl.Fixed) { post(&event{kind: evPtrAxis, flags: axis, a: int32(v)}) })
-	p.OnAxisValue120(func(axis uint32, v int32) { post(&event{kind: evPtrAxisValue, flags: axis, a: v}) })
-	p.OnAxisStop(func(_, axis uint32) { post(&event{kind: evPtrAxisStop, flags: axis}) })
+	// Scroll data accumulates per frame into ax (reader goroutine only) and is
+	// posted as one evPtrAxis on wl_pointer.frame. Without frame (version < 5)
+	// each axis event is posted at once.
+	var ax event
+	framed := s.ver >= 5
+	flush := func() {
+		if ax.kind == evPtrAxis {
+			post(&ax)
+		}
+		ax = event{}
+	}
+	p.OnAxis(func(t, axis uint32, v wl.Fixed) {
+		ax.kind, ax.id = evPtrAxis, t
+		if axis == AxisVertical {
+			ax.b += int32(v)
+		} else {
+			ax.a += int32(v)
+		}
+		if !framed {
+			flush()
+		}
+	})
+	p.OnAxisValue120(func(axis uint32, v int32) {
+		ax.kind = evPtrAxis
+		x, y := int32(uint32(ax.dev)), int32(uint32(ax.dev>>32))
+		if axis == AxisVertical {
+			y += v
+		} else {
+			x += v
+		}
+		ax.dev = uint64(uint32(x)) | uint64(uint32(y))<<32
+	})
+	p.OnAxisSource(func(src uint32) { ax.flags = ax.flags&^axSourceMask | (src+1)&axSourceMask })
+	p.OnAxisStop(func(t, axis uint32) {
+		ax.kind, ax.id = evPtrAxis, t
+		if axis == AxisVertical {
+			ax.flags |= axStopY
+		} else {
+			ax.flags |= axStopX
+		}
+	})
+	p.OnFrame(flush)
 	return nil
 }
 
@@ -469,7 +526,7 @@ func (c *Conn) applySeat(ev *event, h Handler) {
 		h.Error(errors.New("neferclient: keymap descriptor unavailable"))
 	case evSeatCaps:
 		s.applyCaps(uint32(ev.a), h)
-	case evPtrEnter, evPtrLeave, evPtrMotion, evPtrButton, evPtrAxis, evPtrAxisValue, evPtrAxisStop:
+	case evPtrEnter, evPtrLeave, evPtrMotion, evPtrButton, evPtrAxis:
 		if s.pointer != nil && ev.version == s.ptrGen {
 			s.applyPointer(ev, h)
 		}
@@ -534,6 +591,7 @@ func (s *Seat) applyPointer(ev *event, h Handler) {
 		if s.ptrSurf == 0 {
 			return
 		}
+		pe.Time = ev.id
 		switch ev.kind {
 		case evPtrMotion:
 			s.px, s.py = fixed(ev.a), fixed(ev.b)
@@ -541,16 +599,14 @@ func (s *Seat) applyPointer(ev *event, h Handler) {
 		case evPtrButton:
 			pe.Kind, pe.Button, pe.Pressed, pe.Serial = PointerButton, ev.flags, ev.a == 1, ev.serial
 		case evPtrAxis:
-			pe.Kind, pe.Axis = PointerAxis, ev.flags
-			if ev.flags == AxisVertical {
-				pe.DY = fixed(ev.a)
-			} else {
-				pe.DX = fixed(ev.a)
+			pe.Kind, pe.DX, pe.DY = PointerAxis, fixed(ev.a), fixed(ev.b)
+			pe.Value120X, pe.Value120Y = int32(uint32(ev.dev)), int32(uint32(ev.dev>>32))
+			src := ev.flags & axSourceMask
+			if src > uint32(AxisSourceWheelTilt) {
+				src = 0
 			}
-		case evPtrAxisValue:
-			pe.Kind, pe.Axis, pe.Value120 = PointerAxis, ev.flags, ev.a
-		case evPtrAxisStop:
-			pe.Kind, pe.Axis = PointerAxisStop, ev.flags
+			pe.Source = AxisSource(src)
+			pe.StopX, pe.StopY = ev.flags&axStopX != 0, ev.flags&axStopY != 0
 		}
 	}
 	pe.Surface, pe.X, pe.Y = s.ptrSurf, s.px, s.py

@@ -46,21 +46,26 @@ const (
 	// generation of the wl_pointer/wl_keyboard in version, so events of a
 	// released device that are still queued are ignored. global is a wl_surface
 	// object id where a surface is named.
-	evSeatCaps     // a = capabilities
-	evSeatBad      // a = bad code: a seat device event was malformed
-	evPtrEnter     // global = surface, serial, a, b = fixed x, y
-	evPtrLeave     // global = surface
-	evPtrMotion    // a, b = fixed x, y
-	evPtrButton    // flags = button, a = state
-	evPtrAxis      // flags = axis, a = fixed value
-	evPtrAxisValue // flags = axis, a = value120
-	evPtrAxisStop  // flags = axis
-	evKbKeymap     // fd = owned descriptor, flags = size, a = format
-	evKbEnter      // global = surface, serial
-	evKbLeave      // global = surface
-	evKbKey        // flags = evdev code, a = state
-	evKbModifiers  // flags = depressed, dev = latched | locked<<32, a = group
-	evKbRepeat     // a = rate, b = delay
+	evSeatCaps    // a = capabilities
+	evSeatBad     // a = bad code: a seat device event was malformed
+	evPtrEnter    // global = surface, serial, a, b = fixed x, y
+	evPtrLeave    // global = surface
+	evPtrMotion   // id = time, a, b = fixed x, y
+	evPtrButton   // id = time, flags = button, a = state
+	evPtrAxis     // id = time, a, b = fixed dx, dy, dev = value120 x | y<<32, flags = source+1 | axStop*
+	evKbKeymap    // fd = owned descriptor, flags = size, a = format
+	evKbEnter     // global = surface, serial
+	evKbLeave     // global = surface
+	evKbKey       // flags = evdev code, a = state
+	evKbModifiers // flags = depressed, dev = latched | locked<<32, a = group
+	evKbRepeat    // a = rate, b = delay
+)
+
+// evPtrAxis flags: the low byte is AxisSource, then the per-axis stops.
+const (
+	axSourceMask = 0xff
+	axStopX      = 1 << 8
+	axStopY      = 1 << 9
 )
 
 // event is the only thing the reader and the epoll goroutine hand to the

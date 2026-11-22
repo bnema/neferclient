@@ -145,25 +145,81 @@ func TestSeatPointerEvents(t *testing.T) {
 	b := appendU32(appendU32(nil, 77), surf)
 	b = appendU32(appendU32(b, fixed(10.5)), fixed(20.25))
 	srv.write(frame(pointer, 0, b)) // enter
-	srv.write(frame(pointer, 2, append(appendU32(appendU32(nil, 0), fixed(11)), appendU32(nil, fixed(21))...)))
-	srv.write(frame(pointer, 3, appendU32(appendU32(appendU32(appendU32(nil, 78), 0), 0x110), 1))) // button press
-	srv.write(frame(pointer, 4, appendU32(appendU32(appendU32(nil, 0), 0), fixed(15))))            // axis vertical
+	srv.write(frame(pointer, 2, append(appendU32(appendU32(nil, 5), fixed(11)), appendU32(nil, fixed(21))...)))
+	srv.write(frame(pointer, 3, appendU32(appendU32(appendU32(appendU32(nil, 78), 6), 0x110), 1))) // button press
+	srv.write(frame(pointer, 4, appendU32(appendU32(appendU32(nil, 7), 0), fixed(15))))            // axis vertical
 	srv.write(frame(pointer, 9, appendU32(appendU32(nil, 1), negU32(120))))                        // value120 horizontal
-	srv.write(frame(pointer, 7, appendU32(appendU32(nil, 0), 0)))                                  // axis stop
+	srv.write(frame(pointer, 5, nil))                                                              // frame
+	srv.write(frame(pointer, 7, appendU32(appendU32(nil, 8), 0)))                                  // axis stop
+	srv.write(frame(pointer, 5, nil))                                                              // frame
 	srv.write(frame(pointer, 1, appendU32(appendU32(nil, 79), surf)))                              // leave
 	srv.write(frame(pointer, 2, append(appendU32(appendU32(nil, 0), fixed(3)), appendU32(nil, fixed(4))...)))
 	require.NoError(t, c.Roundtrip())
-	dispatchUntil(t, c, h, func() bool { return len(got) >= 7 })
+	dispatchUntil(t, c, h, func() bool { return len(got) >= 6 })
 
-	require.Len(t, got, 7)
+	require.Len(t, got, 6)
 	id := s.ID()
 	require.Equal(t, neferclient.PointerEvent{Surface: id, Kind: neferclient.PointerEnter, X: 10.5, Y: 20.25, Serial: 77}, got[0])
-	require.Equal(t, neferclient.PointerEvent{Surface: id, Kind: neferclient.PointerMotion, X: 11, Y: 21}, got[1])
-	require.Equal(t, neferclient.PointerEvent{Surface: id, Kind: neferclient.PointerButton, X: 11, Y: 21, Button: 0x110, Pressed: true, Serial: 78}, got[2])
-	require.Equal(t, neferclient.PointerEvent{Surface: id, Kind: neferclient.PointerAxis, X: 11, Y: 21, Axis: 0, DY: 15}, got[3])
-	require.Equal(t, neferclient.PointerEvent{Surface: id, Kind: neferclient.PointerAxis, X: 11, Y: 21, Axis: 1, Value120: -120}, got[4])
-	require.Equal(t, neferclient.PointerEvent{Surface: id, Kind: neferclient.PointerAxisStop, X: 11, Y: 21}, got[5])
-	require.Equal(t, neferclient.PointerEvent{Surface: id, Kind: neferclient.PointerLeave, X: 11, Y: 21}, got[6])
+	require.Equal(t, neferclient.PointerEvent{Surface: id, Kind: neferclient.PointerMotion, X: 11, Y: 21, Time: 5}, got[1])
+	require.Equal(t, neferclient.PointerEvent{Surface: id, Kind: neferclient.PointerButton, X: 11, Y: 21, Button: 0x110, Pressed: true, Serial: 78, Time: 6}, got[2])
+	require.Equal(t, neferclient.PointerEvent{Surface: id, Kind: neferclient.PointerAxis, X: 11, Y: 21, DY: 15, Value120X: -120, Time: 7}, got[3])
+	require.Equal(t, neferclient.PointerEvent{Surface: id, Kind: neferclient.PointerAxis, X: 11, Y: 21, StopY: true, Time: 8}, got[4])
+	require.Equal(t, neferclient.PointerEvent{Surface: id, Kind: neferclient.PointerLeave, X: 11, Y: 21}, got[5])
+}
+
+// TestSeatPointerAxisFrames checks that the scroll data of one wl_pointer
+// frame becomes one PointerAxis event, whatever the order within the frame.
+func TestSeatPointerAxisFrames(t *testing.T) {
+	c, srv, peer, s := seatSetup(t)
+	pointer, _ := peer.ids()
+	surf := s.SurfaceObjectID()
+
+	var got []neferclient.PointerEvent
+	h := neferclientmocks.NewMockHandler(t)
+	h.EXPECT().Pointer(mock.Anything).Run(func(ev *neferclient.PointerEvent) { got = append(got, *ev) }).Return()
+
+	axis := func(time, ax uint32, v float64) {
+		srv.write(frame(pointer, 4, appendU32(appendU32(appendU32(nil, time), ax), fixed(v))))
+	}
+	source := func(src uint32) { srv.write(frame(pointer, 6, appendU32(nil, src))) }
+	stop := func(time, ax uint32) { srv.write(frame(pointer, 7, appendU32(appendU32(nil, time), ax))) }
+	value120 := func(ax uint32, v uint32) { srv.write(frame(pointer, 9, appendU32(appendU32(nil, ax), v))) }
+	end := func() { srv.write(frame(pointer, 5, nil)) }
+
+	b := appendU32(appendU32(nil, 1), surf)
+	srv.write(frame(pointer, 0, appendU32(appendU32(b, fixed(4)), fixed(6)))) // enter
+	end()
+
+	// Touchpad: several axis events, the source last, and a horizontal stop.
+	axis(10, 0, 1.5)
+	axis(11, 1, -2)
+	stop(12, 1)
+	axis(12, 0, 0.5)
+	source(1) // finger
+	end()
+	// Wheel: value120 before the continuous value.
+	value120(0, 240)
+	source(0) // wheel
+	axis(20, 0, 30)
+	end()
+	// Stop only.
+	stop(30, 0)
+	source(1)
+	end()
+	// A frame without scroll data emits no axis event.
+	end()
+
+	require.NoError(t, c.Roundtrip())
+	dispatchUntil(t, c, h, func() bool { return len(got) >= 4 })
+	require.Len(t, got, 4)
+	id := s.ID()
+	require.Equal(t, neferclient.PointerEnter, got[0].Kind)
+	require.Equal(t, neferclient.PointerEvent{Surface: id, Kind: neferclient.PointerAxis, X: 4, Y: 6,
+		DX: -2, DY: 2, Source: neferclient.AxisSourceFinger, StopX: true, Time: 12}, got[1])
+	require.Equal(t, neferclient.PointerEvent{Surface: id, Kind: neferclient.PointerAxis, X: 4, Y: 6,
+		DY: 30, Value120Y: 240, Source: neferclient.AxisSourceWheel, Time: 20}, got[2])
+	require.Equal(t, neferclient.PointerEvent{Surface: id, Kind: neferclient.PointerAxis, X: 4, Y: 6,
+		Source: neferclient.AxisSourceFinger, StopY: true, Time: 30}, got[3])
 }
 
 func TestSeatCursorShape(t *testing.T) {
@@ -468,12 +524,13 @@ func TestAllocPointer(t *testing.T) {
 		batch = append(batch, frame(pointer, 3, appendU32(appendU32(appendU32(appendU32(nil, 6), 0), 0x110), uint32(i%2)))...)
 		batch = append(batch, frame(pointer, 4, appendU32(appendU32(appendU32(nil, 0), 0), fixed(2)))...)
 		batch = append(batch, frame(pointer, 9, appendU32(appendU32(nil, 0), 120))...)
+		batch = append(batch, frame(pointer, 5, nil)...) // frame: one axis event
 	}
 	step := func() {
 		if _, err := srv.conn.Write(batch); err != nil {
 			t.Fatal(err)
 		}
-		for c.QueueLen() < 4*rounds {
+		for c.QueueLen() < 3*rounds {
 			runtime.Gosched()
 		}
 		if err := c.Dispatch(h); err != nil {
@@ -484,7 +541,7 @@ func TestAllocPointer(t *testing.T) {
 	step()
 	before := h.pointers
 	allocs := testing.AllocsPerRun(20, step)
-	t.Logf("allocs per Dispatch of %d pointer events: %v", 4*rounds, allocs)
+	t.Logf("allocs per Dispatch of %d pointer events: %v", 3*rounds, allocs)
 	require.Zero(t, allocs)
 	require.Greater(t, h.pointers, before)
 	require.Zero(t, h.errs)
