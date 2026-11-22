@@ -229,6 +229,22 @@ func TestSurfaceReleasedErrorReturnedByDraw(t *testing.T) {
 	assert.ErrorIs(t, h.s.Draw(), boom)
 }
 
+func TestSurfaceErrWithoutDraw(t *testing.T) {
+	h := newHarness(t, Config{}, 0)
+	boom := errors.New("boom")
+	h.s.newRenderer = func(nefergui.RendererConfig) (renderer, func(*nefergui.Output) (bool, error), error) {
+		return nil, nil, boom
+	}
+	require.NoError(t, h.s.Err())
+	h.fb = feedback(1)
+	h.s.Configure(800, 600)
+	err := h.s.Err()
+	require.ErrorIs(t, err, boom)
+	assert.ErrorContains(t, err, "gui: renderer:")
+	assert.Nil(t, h.s.Renderer())
+	assert.Equal(t, err, h.s.Draw())
+}
+
 func TestSurfaceOpaqueFollowsTransparent(t *testing.T) {
 	for _, transparent := range []bool{false, true} {
 		h := built(t, Config{Renderer: nefergui.RendererConfig{Transparent: transparent}}, 1)

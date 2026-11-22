@@ -259,6 +259,12 @@ func (s *Surface[T]) inputRegion() {
 	}
 }
 
+// Err returns the first stored error, or nil. An error is fatal for the
+// Surface and Draw returns the same one. An app that gates Draw, for example
+// until [Surface.Renderer] is non-nil, must check Err on each loop pass:
+// a renderer setup failure leaves Renderer nil forever.
+func (s *Surface[T]) Err() error { return s.err }
+
 // Draw returns the first stored error, then renders and presents a frame
 // when one changed and the frame gate is open, and arms [Surface.Timer].
 // An error is fatal for the Surface: every later Draw returns it.
