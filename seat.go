@@ -72,8 +72,8 @@ const (
 
 // Scroll axes of wl_pointer.axis.
 const (
-	AxisVertical   = 0
-	AxisHorizontal = 1
+	axisVertical   = 0
+	axisHorizontal = 1
 )
 
 // AxisSource is the device kind behind a [PointerAxis] event, mirroring
@@ -84,7 +84,7 @@ const (
 	AxisSourceUnknown    AxisSource = iota // not sent (seat version < 5, or omitted)
 	AxisSourceWheel                        // discrete wheel steps
 	AxisSourceFinger                       // touchpad: a stop follows the lift
-	AxisSourceContinuous                   // continuous device without a stop
+	AxisSourceContinuous                   // continuous device: may send a stop, only finger guarantees it
 	AxisSourceWheelTilt                    // sideways wheel tilt
 )
 
@@ -100,7 +100,8 @@ type PointerEvent struct {
 	Pressed bool    // PointerButton
 
 	// PointerAxis: wheel value in 1/120 notches per axis, summed over the
-	// frame (seat version >= 8). A wheel sends both this and DX/DY: use one.
+	// frame. Seat versions 5-7 send whole notches (axis_discrete), reported
+	// here as notches*120. A wheel sends both this and DX/DY: use one.
 	Value120X, Value120Y int32
 	Source               AxisSource // PointerAxis
 	StopX, StopY         bool       // PointerAxis: the scroll sequence on that axis ended
@@ -411,10 +412,6 @@ func (s *Seat) newPointer() error {
 		e.version = gen
 		q.post(e)
 	}
-	p.OnEnter(func(serial, surf uint32, x, y wl.Fixed) {
-		post(&event{kind: evPtrEnter, global: surf, serial: serial, a: int32(x), b: int32(y)})
-	})
-	p.OnLeave(func(_, surf uint32) { post(&event{kind: evPtrLeave, global: surf}) })
 	p.OnMotion(func(t uint32, x, y wl.Fixed) { post(&event{kind: evPtrMotion, id: t, a: int32(x), b: int32(y)}) })
 	p.OnButton(func(serial, t, button, state uint32) {
 		post(&event{kind: evPtrButton, id: t, serial: serial, flags: button, a: int32(state)})
@@ -432,7 +429,7 @@ func (s *Seat) newPointer() error {
 	}
 	p.OnAxis(func(t, axis uint32, v wl.Fixed) {
 		ax.kind, ax.id = evPtrAxis, t
-		if axis == AxisVertical {
+		if axis == axisVertical {
 			ax.b += int32(v)
 		} else {
 			ax.a += int32(v)
@@ -441,20 +438,34 @@ func (s *Seat) newPointer() error {
 			flush()
 		}
 	})
-	p.OnAxisValue120(func(axis uint32, v int32) {
+	add120 := func(axis uint32, v int32) {
 		ax.kind = evPtrAxis
 		x, y := int32(uint32(ax.dev)), int32(uint32(ax.dev>>32))
-		if axis == AxisVertical {
+		if axis == axisVertical {
 			y += v
 		} else {
 			x += v
 		}
 		ax.dev = uint64(uint32(x)) | uint64(uint32(y))<<32
+	}
+	p.OnAxisValue120(add120)
+	if s.ver < 8 { // axis_discrete is replaced by axis_value120 from version 8
+		p.OnAxisDiscrete(func(axis uint32, v int32) { add120(axis, v*120) })
+	}
+	// Enter and leave can share a frame with scroll data: the pending scroll
+	// belongs to the surface before the change.
+	p.OnEnter(func(serial, surf uint32, x, y wl.Fixed) {
+		flush()
+		post(&event{kind: evPtrEnter, global: surf, serial: serial, a: int32(x), b: int32(y)})
+	})
+	p.OnLeave(func(_, surf uint32) {
+		flush()
+		post(&event{kind: evPtrLeave, global: surf})
 	})
 	p.OnAxisSource(func(src uint32) { ax.flags = ax.flags&^axSourceMask | (src+1)&axSourceMask })
 	p.OnAxisStop(func(t, axis uint32) {
 		ax.kind, ax.id = evPtrAxis, t
-		if axis == AxisVertical {
+		if axis == axisVertical {
 			ax.flags |= axStopY
 		} else {
 			ax.flags |= axStopX

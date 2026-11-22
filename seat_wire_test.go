@@ -116,7 +116,19 @@ func (p *seatPeer) key(kb, code, state uint32) []byte {
 
 func seatSetup(t *testing.T) (*neferclient.Conn, *wireServer, *seatPeer, *neferclient.Surface) {
 	t.Helper()
-	c, srv := connectWire(t, seatGlobals, surfaceOutputs)
+	return seatSetupVersion(t, 9)
+}
+
+// seatSetupVersion is seatSetup with wl_seat announced at version v.
+func seatSetupVersion(t *testing.T, v uint32) (*neferclient.Conn, *wireServer, *seatPeer, *neferclient.Surface) {
+	t.Helper()
+	globals := append([]wireGlobal{}, seatGlobals...)
+	for i := range globals {
+		if globals[i].iface == "wl_seat" {
+			globals[i].version = v
+		}
+	}
+	c, srv := connectWire(t, globals, surfaceOutputs)
 	peer := newSeatPeer(t, srv)
 	s, err := c.NewToplevel("seat", 64, 48)
 	require.NoError(t, err)
@@ -650,4 +662,94 @@ func TestSeatModifiersGroupOnlyAndKeyOrder(t *testing.T) {
 	require.NoError(t, c.Dispatch(h))
 	require.Equal(t, []string{"key", "mods"}, calls)
 	require.Equal(t, []neferclient.Modifiers{0}, keyMods)
+}
+
+// axisPeer scripts wl_pointer scroll events and collects PointerEvents.
+type axisPeer struct {
+	t       *testing.T
+	c       *neferclient.Conn
+	srv     *wireServer
+	pointer uint32
+	got     []neferclient.PointerEvent
+	h       *neferclientmocks.MockHandler
+}
+
+func newAxisPeer(t *testing.T, v uint32) (*axisPeer, *neferclient.Surface) {
+	c, srv, peer, s := seatSetupVersion(t, v)
+	pointer, _ := peer.ids()
+	require.NotZero(t, pointer)
+	p := &axisPeer{t: t, c: c, srv: srv, pointer: pointer, h: neferclientmocks.NewMockHandler(t)}
+	p.h.EXPECT().Pointer(mock.Anything).Run(func(ev *neferclient.PointerEvent) { p.got = append(p.got, *ev) }).Return()
+	return p, s
+}
+
+func (p *axisPeer) enter(surf uint32, serial uint32) {
+	b := appendU32(appendU32(nil, serial), surf)
+	p.srv.write(frame(p.pointer, 0, appendU32(appendU32(b, fixed(4)), fixed(6))))
+}
+func (p *axisPeer) leave(surf uint32) {
+	p.srv.write(frame(p.pointer, 1, appendU32(appendU32(nil, 9), surf)))
+}
+func (p *axisPeer) axis(time, ax uint32, v float64) {
+	p.srv.write(frame(p.pointer, 4, appendU32(appendU32(appendU32(nil, time), ax), fixed(v))))
+}
+func (p *axisPeer) stop(time, ax uint32) {
+	p.srv.write(frame(p.pointer, 7, appendU32(appendU32(nil, time), ax)))
+}
+func (p *axisPeer) discrete(ax, v uint32) {
+	p.srv.write(frame(p.pointer, 8, appendU32(appendU32(nil, ax), v)))
+}
+func (p *axisPeer) end() { p.srv.write(frame(p.pointer, 5, nil)) }
+
+func (p *axisPeer) wait(n int) {
+	require.NoError(p.t, p.c.Roundtrip())
+	dispatchUntil(p.t, p.c, p.h, func() bool { return len(p.got) >= n })
+	require.Len(p.t, p.got, n)
+}
+
+// TestSeatPointerAxisUnframed: below version 5 there is no frame event, so
+// each axis event is reported at once.
+func TestSeatPointerAxisUnframed(t *testing.T) {
+	p, s := newAxisPeer(t, 4)
+	p.enter(s.SurfaceObjectID(), 1)
+	p.axis(10, 0, 3)
+	p.axis(11, 1, -1)
+	p.wait(3)
+	id := s.ID()
+	require.Equal(t, neferclient.PointerEvent{Surface: id, Kind: neferclient.PointerAxis, X: 4, Y: 6, DY: 3, Time: 10}, p.got[1])
+	require.Equal(t, neferclient.PointerEvent{Surface: id, Kind: neferclient.PointerAxis, X: 4, Y: 6, DX: -1, Time: 11}, p.got[2])
+}
+
+// TestSeatPointerAxisDiscrete: versions 5-7 report wheel notches with
+// axis_discrete, delivered as Value120X/Y = notches*120.
+func TestSeatPointerAxisDiscrete(t *testing.T) {
+	p, s := newAxisPeer(t, 7)
+	p.enter(s.SurfaceObjectID(), 1)
+	p.end()
+	p.srv.write(frame(p.pointer, 6, appendU32(nil, 0))) // source wheel
+	p.discrete(0, 2)
+	p.axis(10, 0, 30)
+	p.discrete(1, negU32(1))
+	p.axis(10, 1, -15)
+	p.end()
+	p.wait(2)
+	require.Equal(t, neferclient.PointerEvent{Surface: s.ID(), Kind: neferclient.PointerAxis, X: 4, Y: 6,
+		DX: -15, DY: 30, Value120X: -120, Value120Y: 240, Source: neferclient.AxisSourceWheel, Time: 10}, p.got[1])
+}
+
+// TestSeatPointerAxisLeaveInFrame: scroll data pending when a leave arrives
+// in the same frame is reported for the surface being left.
+func TestSeatPointerAxisLeaveInFrame(t *testing.T) {
+	p, s := newAxisPeer(t, 9)
+	surf := s.SurfaceObjectID()
+	p.enter(surf, 1)
+	p.end()
+	p.axis(10, 0, 5)
+	p.stop(11, 1)
+	p.leave(surf)
+	p.end()
+	p.wait(3)
+	require.Equal(t, neferclient.PointerEvent{Surface: s.ID(), Kind: neferclient.PointerAxis, X: 4, Y: 6,
+		DY: 5, StopX: true, Time: 11}, p.got[1])
+	require.Equal(t, neferclient.PointerLeave, p.got[2].Kind)
 }

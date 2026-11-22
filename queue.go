@@ -77,7 +77,7 @@ type event struct {
 	global  uint32
 	version uint32
 	flags   uint32
-	id      uint32 // wl_surface object id for surface events
+	id      uint32 // wl_surface object id for surface events; timestamp for evPtrMotion, evPtrButton, evPtrAxis
 	serial  uint32
 	fd      int32 // epoll data, or a received descriptor owned by the event
 	a, b    int32
