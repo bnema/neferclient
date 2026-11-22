@@ -2,8 +2,6 @@ package gui
 
 import (
 	"errors"
-	"runtime"
-	"strings"
 	"testing"
 	"time"
 
@@ -473,71 +471,6 @@ func TestSurfaceInputRegionOff(t *testing.T) {
 	require.NoError(t, h.s.Draw()) // no SetInputRegion call
 }
 
-// allocsOutsideMocks runs fn runs times and returns the total number of
-// profiled objects Surface allocated, outside the generated mocks and
-// testify. The total is not divided by runs: the tiny allocator profiles one
-// sample per 16-byte block, so a small allocation per run shows up only a few
-// times. testify records
-// every call (caller info, argument diffs), so testing.AllocsPerRun would
-// count the mocks; the heap profile keeps the stack of every allocation, and
-// only stacks through Surface and not through a mock
-// count (the runtime and the profiler itself allocate too).
-func allocsOutsideMocks(t *testing.T, runs int, fn func()) int64 {
-	t.Helper()
-	old := runtime.MemProfileRate
-	runtime.MemProfileRate = 1
-	defer func() { runtime.MemProfileRate = old }()
-	before := heapByStack()
-	for range runs {
-		fn()
-	}
-	after := heapByStack()
-	var n int64
-	for stack, objs := range after {
-		if d := objs - before[stack]; d > 0 && strings.Contains(stack, "gui.(*Surface[") && !throughMock(stack) {
-			n += d
-			t.Logf("allocation outside mocks:\n%s", stack)
-		}
-	}
-	return n
-}
-
-// heapByStack returns the cumulative allocated objects of each heap profile
-// stack, as text.
-func heapByStack() map[string]int64 {
-	runtime.GC() // the profile publishes allocations after a GC cycle
-	runtime.GC()
-	var recs []runtime.MemProfileRecord
-	n, _ := runtime.MemProfile(nil, true)
-	for {
-		recs = make([]runtime.MemProfileRecord, n+64)
-		var ok bool
-		if n, ok = runtime.MemProfile(recs, true); ok {
-			recs = recs[:n]
-			break
-		}
-	}
-	out := make(map[string]int64, len(recs))
-	for _, r := range recs {
-		var b strings.Builder
-		frames := runtime.CallersFrames(r.Stack())
-		for {
-			f, more := frames.Next()
-			b.WriteString(f.Function)
-			b.WriteByte('\n')
-			if !more {
-				break
-			}
-		}
-		out[b.String()] += r.AllocObjects
-	}
-	return out
-}
-
-func throughMock(stack string) bool {
-	return strings.Contains(stack, "github.com/stretchr/testify") || strings.Contains(stack, "gui.(*mock")
-}
-
 // TestAllocSurface checks that the steady-state paths of Surface allocate
 // nothing outside the mocks they call.
 func TestAllocSurface(t *testing.T) {
@@ -572,8 +505,7 @@ func TestAllocSurface(t *testing.T) {
 			func() { h.s.FDReady(watch) }},
 	}
 	for _, c := range cases {
-		c.run() // warm up: grow reused buffers once
-		assert.Zero(t, allocsOutsideMocks(t, 100, c.run), c.name)
+		assertNoAllocs(t, c.name, "gui.(*Surface[", c.run)
 	}
 	require.NoError(t, h.s.Draw())
 }

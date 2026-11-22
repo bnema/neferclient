@@ -35,3 +35,8 @@ packages:
       fdWatcher:
       cursorSetter:
       renderer:
+      Hosted:
+        config:
+          dir: mocks/gui
+          pkgname: guimocks
+          filename: hosted_mock.go
