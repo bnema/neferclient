@@ -40,9 +40,10 @@ type Config struct {
 // All methods run on the connection's owner goroutine. Event methods store
 // their first error; the next [Surface.Draw] returns it.
 type Surface[T any] struct {
-	conn fdWatcher
-	surf wlSurface
-	cfg  Config
+	conn   fdWatcher
+	cursor cursorSetter
+	surf   wlSurface
+	cfg    Config
 
 	// newRenderer builds a renderer and its render closure; render keeps the
 	// closure of the last build.
@@ -62,13 +63,19 @@ type Surface[T any] struct {
 	stalled     bool // the gate is open but the last Render built nothing
 	zoom        float64
 	timer       *time.Timer
+	in          nefergui.Input // reused: passed through an interface
+	mods        nefergui.Modifiers
+	inside      bool                    // the pointer is over the surface
+	want        neferclient.CursorShape // shape of the last presented frame
+	sent        neferclient.CursorShape // shape last sent to the seat
+	region      []neferclient.Rect
 	err         error
 }
 
 // NewSurface hosts surf. The renderer is built later, from the first
 // configure with dmabuf feedback; until then Renderer and Wake return nil.
 func NewSurface[T any](conn *neferclient.Conn, surf *neferclient.Surface, cfg Config, model *T, view func(*nefergui.Frame, *T)) *Surface[T] {
-	s := newSurface[T](conn, surf, cfg)
+	s := newSurface[T](conn, conn.Seat(), surf, cfg)
 	s.newRenderer = func(rc nefergui.RendererConfig) (renderer, func(*nefergui.Output) (bool, error), error) {
 		r, err := nefergui.NewRenderer(rc)
 		if err != nil {
@@ -80,8 +87,9 @@ func NewSurface[T any](conn *neferclient.Conn, surf *neferclient.Surface, cfg Co
 }
 
 // newSurface builds a Surface around the seams; the caller sets newRenderer.
-func newSurface[T any](conn fdWatcher, surf wlSurface, cfg Config) *Surface[T] {
-	s := &Surface[T]{conn: conn, surf: surf, cfg: cfg, live: make(map[uint64]int), timer: time.NewTimer(time.Hour)}
+func newSurface[T any](conn fdWatcher, cursor cursorSetter, surf wlSurface, cfg Config) *Surface[T] {
+	s := &Surface[T]{conn: conn, cursor: cursor, surf: surf, cfg: cfg, want: neferclient.CursorDefault, sent: neferclient.CursorDefault,
+		region: make([]neferclient.Rect, 0, 4), live: make(map[uint64]int), timer: time.NewTimer(time.Hour)}
 	s.timer.Stop()
 	s.zoom = cfg.Zoom
 	if s.zoom <= 0 {
@@ -168,6 +176,89 @@ func (s *Surface[T]) FDReady(id uint64) {
 	}
 }
 
+// Pointer handles a pointer event: OnPointer sees it first, then it reaches
+// the renderer in the zoomed logical space of the view. Every enter sets the
+// cursor again, since the shape is only valid after an enter.
+func (s *Surface[T]) Pointer(ev *neferclient.PointerEvent) {
+	switch ev.Kind {
+	case neferclient.PointerEnter:
+		s.inside = true
+		s.setCursor(s.want)
+	case neferclient.PointerLeave:
+		s.inside = false
+	}
+	if s.cfg.OnPointer != nil && s.cfg.OnPointer(ev) || s.r == nil {
+		return
+	}
+	in, ok := PointerInput(ev, s.zoom, s.mods)
+	if !ok {
+		return
+	}
+	s.in = in
+	s.input()
+}
+
+// Key handles a key event: OnKey sees it first, then it reaches the
+// renderer.
+func (s *Surface[T]) Key(ev *neferclient.KeyEvent) {
+	if s.cfg.OnKey != nil && s.cfg.OnKey(ev) || s.r == nil {
+		return
+	}
+	s.in = KeyInput(ev)
+	s.input()
+	s.in.Text = nil // valid only during the call
+}
+
+// KeyboardFocus sends a focus in or out to the renderer.
+func (s *Surface[T]) KeyboardFocus(focused bool) {
+	if s.r == nil {
+		return
+	}
+	s.in = nefergui.Input{Kind: nefergui.InputFocusOut}
+	if focused {
+		s.in.Kind = nefergui.InputFocusIn
+	}
+	s.input()
+}
+
+// ModifiersChanged records the held modifiers; pointer presses carry them.
+func (s *Surface[T]) ModifiersChanged(m neferclient.Modifiers) { s.mods = Modifiers(m) }
+
+// input hands s.in to OnInput, then to the renderer.
+func (s *Surface[T]) input() {
+	if s.cfg.OnInput != nil && s.cfg.OnInput(&s.in) {
+		s.r.Invalidate()
+	}
+	s.r.Input(&s.in)
+}
+
+func (s *Surface[T]) setCursor(c neferclient.CursorShape) {
+	s.sent = c
+	if err := s.cursor.SetCursor(c); err != nil {
+		s.fail(fmt.Errorf("gui: cursor: %w", err))
+	}
+}
+
+// inputRegion forwards the view's input region when it changed. A failed
+// send is fatal: the surface would keep a wrong region. A nil region is the whole surface; an empty one lets
+// every event through.
+func (s *Surface[T]) inputRegion() {
+	if !s.cfg.InputRegion || !s.out.InputRectsChanged {
+		return
+	}
+	var region []neferclient.Rect
+	if s.out.InputRects != nil {
+		s.region = s.region[:0]
+		for _, r := range s.out.InputRects {
+			s.region = append(s.region, neferclient.Rect{X: r.X, Y: r.Y, Width: r.Width, Height: r.Height})
+		}
+		region = s.region
+	}
+	if err := s.surf.SetInputRegion(region); err != nil {
+		s.fail(fmt.Errorf("gui: input region: %w", err))
+	}
+}
+
 // Draw returns the first stored error, then renders and presents a frame
 // when one changed and the frame gate is open, and arms [Surface.Timer].
 // An error is fatal for the Surface: every later Draw returns it.
@@ -186,9 +277,17 @@ func (s *Surface[T]) Draw() error {
 		}
 		s.stalled = !ok
 		if ok {
+			// The region goes first so that the first Present carries it; later
+			// changes commit at once (neferclient).
+			if s.inputRegion(); s.err != nil {
+				return s.err
+			}
 			if err := s.present(); err != nil {
 				s.fail(err)
 				return s.err
+			}
+			if s.want = Cursor(s.out.Cursor); s.inside && s.want != s.sent {
+				s.setCursor(s.want)
 			}
 		}
 	}

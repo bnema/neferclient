@@ -2,6 +2,8 @@ package gui
 
 import (
 	"errors"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -20,6 +22,7 @@ const testID neferclient.SurfaceID = 3
 type harness struct {
 	t       *testing.T
 	conn    *mockfdWatcher
+	cur     *mockcursorSetter
 	surf    *mockwlSurface
 	s       *Surface[int]
 	fb      *neferclient.Feedback
@@ -30,7 +33,7 @@ type harness struct {
 }
 
 func newHarness(t *testing.T, cfg Config, renderers int) *harness {
-	h := &harness{t: t, conn: newMockfdWatcher(t), surf: newMockwlSurface(t)}
+	h := &harness{t: t, conn: newMockfdWatcher(t), cur: newMockcursorSetter(t), surf: newMockwlSurface(t)}
 	h.surf.EXPECT().ID().Return(testID).Maybe()
 	h.surf.EXPECT().Size().Return(800, 600, 1.5).Maybe()
 	h.surf.EXPECT().Feedback().RunAndReturn(func() *neferclient.Feedback { return h.fb }).Maybe()
@@ -42,7 +45,7 @@ func newHarness(t *testing.T, cfg Config, renderers int) *harness {
 		r.EXPECT().Deadline().Return(time.Time{}, false).Maybe()
 		h.rs = append(h.rs, r)
 	}
-	h.s = newSurface[int](h.conn, h.surf, cfg)
+	h.s = newSurface[int](h.conn, h.cur, h.surf, cfg)
 	h.s.newRenderer = func(rc nefergui.RendererConfig) (renderer, func(*nefergui.Output) (bool, error), error) {
 		require.Less(t, len(h.cfgs), len(h.rs), "unexpected renderer build")
 		h.cfgs = append(h.cfgs, rc)
@@ -328,4 +331,249 @@ func TestSurfaceCloseAfterConn(t *testing.T) {
 	h.rs[0].EXPECT().Close().Return(nil).Once()
 	require.NoError(t, h.s.CloseAfterConn())
 	require.NoError(t, h.s.CloseAfterConn())
+}
+
+func TestSurfaceConsumedKeyDoesNotReachInput(t *testing.T) {
+	var seen *neferclient.KeyEvent
+	h := built(t, Config{OnKey: func(ev *neferclient.KeyEvent) bool { seen = ev; return ev.Keysym == 0x61 }}, 1)
+	a := neferclient.KeyEvent{Keysym: 0x61, Pressed: true}
+	h.s.Key(&a) // consumed: no Input call (the mock would fail)
+	assert.Same(t, &a, seen)
+
+	h.rs[0].EXPECT().Input(mock.MatchedBy(func(in *nefergui.Input) bool {
+		return in.Kind == nefergui.InputKey && in.Keysym == 0x62
+	})).Return(true).Once()
+	b := neferclient.KeyEvent{Keysym: 0x62, Pressed: true}
+	h.s.Key(&b)
+}
+
+func TestSurfaceConsumedPointerDoesNotReachInput(t *testing.T) {
+	h := built(t, Config{OnPointer: func(*neferclient.PointerEvent) bool { return true }}, 1)
+	h.s.Pointer(&neferclient.PointerEvent{Kind: neferclient.PointerMotion})
+}
+
+func TestSurfaceOnInput(t *testing.T) {
+	var got []nefergui.Input
+	h := built(t, Config{Zoom: 2, OnInput: func(in *nefergui.Input) bool {
+		got = append(got, *in)
+		return in.Kind == nefergui.InputPointerMotion
+	}}, 1)
+	r := h.rs[0]
+	r.ExpectedCalls = nil
+	mock.InOrder(
+		r.EXPECT().Invalidate().Call.Once(), // OnInput returned true
+		r.EXPECT().Input(mock.MatchedBy(func(in *nefergui.Input) bool {
+			return in.Kind == nefergui.InputPointerMotion && in.X == 5
+		})).Return(true).Call.Once(),
+		r.EXPECT().Input(mock.MatchedBy(func(in *nefergui.Input) bool {
+			return in.Kind == nefergui.InputPointerLeave
+		})).Return(false).Call.Once(),
+	)
+	h.s.Pointer(&neferclient.PointerEvent{Kind: neferclient.PointerMotion, X: 10})
+	h.cur.EXPECT().SetCursor(mock.Anything).Return(nil).Maybe()
+	h.s.Pointer(&neferclient.PointerEvent{Kind: neferclient.PointerLeave})
+	require.Len(t, got, 2)
+	assert.Equal(t, nefergui.Input{Kind: nefergui.InputPointerMotion, X: 5}, got[0])
+}
+
+func TestSurfacePressCarriesModifiers(t *testing.T) {
+	h := built(t, Config{}, 1)
+	h.s.ModifiersChanged(neferclient.ModShift | neferclient.ModCapsLock)
+	h.rs[0].EXPECT().Input(mock.MatchedBy(func(in *nefergui.Input) bool {
+		return in.Kind == nefergui.InputPointerPress && in.Modifiers == nefergui.ModShift|nefergui.ModCapsLock
+	})).Return(true).Once()
+	h.s.Pointer(&neferclient.PointerEvent{Kind: neferclient.PointerButton, Button: 272, Pressed: true})
+}
+
+func TestSurfaceKeyboardFocus(t *testing.T) {
+	h := built(t, Config{}, 1)
+	mock.InOrder(
+		h.rs[0].EXPECT().Input(&nefergui.Input{Kind: nefergui.InputFocusIn}).Return(true).Call.Once(),
+		h.rs[0].EXPECT().Input(&nefergui.Input{Kind: nefergui.InputFocusOut}).Return(true).Call.Once(),
+	)
+	h.s.KeyboardFocus(true)
+	h.s.KeyboardFocus(false)
+}
+
+func TestSurfaceEventsDroppedWithoutRenderer(t *testing.T) {
+	h := newHarness(t, Config{}, 0)
+	h.s.Key(&neferclient.KeyEvent{Keysym: 0x61})
+	h.s.KeyboardFocus(true)
+	h.s.Pointer(&neferclient.PointerEvent{Kind: neferclient.PointerMotion})
+}
+
+func TestSurfaceCursor(t *testing.T) {
+	h := built(t, Config{}, 1)
+	h.rs[0].EXPECT().Input(mock.Anything).Return(true).Maybe()
+	h.expectPresent()
+	draw := func(c nefergui.Cursor) {
+		t.Helper()
+		h.frames = []nefergui.Output{{Buffer: 1, Cursor: c}}
+		h.s.Frame()
+		require.NoError(t, h.s.Draw())
+	}
+	enter := &neferclient.PointerEvent{Kind: neferclient.PointerEnter}
+	leave := &neferclient.PointerEvent{Kind: neferclient.PointerLeave}
+	mock.InOrder(
+		h.cur.EXPECT().SetCursor(neferclient.CursorText).Return(nil).Call.Once(),    // enter: the shape already drawn
+		h.cur.EXPECT().SetCursor(neferclient.CursorPointer).Return(nil).Call.Once(), // changed while inside
+		h.cur.EXPECT().SetCursor(neferclient.CursorDefault).Return(nil).Call.Once(), // re-enter over blank
+	)
+	draw(nefergui.CursorText) // outside: not sent, but remembered
+	h.s.Pointer(enter)
+	draw(nefergui.CursorText) // unchanged: not sent
+	draw(nefergui.CursorPointer)
+	h.s.Pointer(leave)
+	draw(nefergui.CursorDefault) // outside: not sent
+	h.s.Pointer(enter)
+	draw(nefergui.CursorDefault) // already sent on enter
+}
+
+func TestSurfaceInputRegion(t *testing.T) {
+	h := built(t, Config{InputRegion: true}, 1)
+	rects := []nefergui.Rect{{X: 1, Y: 2, Width: 3, Height: 4}}
+	want := []neferclient.Rect{{X: 1, Y: 2, Width: 3, Height: 4}}
+	h.frames = []nefergui.Output{
+		{Buffer: 1, InputRects: rects}, // unchanged: not sent
+		{Buffer: 1, InputRects: rects, InputRectsChanged: true},
+		{Buffer: 1, InputRects: []nefergui.Rect{}, InputRectsChanged: true},
+		{Buffer: 1, InputRectsChanged: true},
+	}
+	present := h.surf.EXPECT().Present(mock.Anything).Return(nil).Call.Once()
+	mock.InOrder(
+		present,
+		h.surf.EXPECT().SetInputRegion(want).Return(nil).Call.Once(),
+		h.surf.EXPECT().Present(mock.Anything).Return(nil).Call.Once(), // the region is set before the commit
+		h.surf.EXPECT().SetInputRegion([]neferclient.Rect{}).Return(nil).Call.Once(),
+		h.surf.EXPECT().Present(mock.Anything).Return(nil).Call.Once(),
+		h.surf.EXPECT().SetInputRegion([]neferclient.Rect(nil)).Return(nil).Call.Once(),
+		h.surf.EXPECT().Present(mock.Anything).Return(nil).Call.Once(),
+	)
+	for range 4 {
+		require.NoError(t, h.s.Draw())
+		h.s.Frame()
+	}
+}
+
+func TestSurfaceInputRegionErrorIsFatal(t *testing.T) {
+	h := built(t, Config{InputRegion: true}, 1)
+	boom := errors.New("boom")
+	h.frames = []nefergui.Output{{Buffer: 1, InputRectsChanged: true}, {Buffer: 1, InputRectsChanged: true}}
+	h.surf.EXPECT().SetInputRegion([]neferclient.Rect(nil)).Return(boom).Once()
+	require.ErrorIs(t, h.s.Draw(), boom) // no Present: the frame is not committed
+	h.s.Frame()
+	require.ErrorIs(t, h.s.Draw(), boom)
+	assert.Equal(t, 1, h.renders)
+}
+
+func TestSurfaceInputRegionOff(t *testing.T) {
+	h := built(t, Config{}, 1)
+	h.expectPresent()
+	h.frames = []nefergui.Output{{Buffer: 1, InputRectsChanged: true}}
+	require.NoError(t, h.s.Draw()) // no SetInputRegion call
+}
+
+// allocsOutsideMocks runs fn runs times and returns the total number of
+// profiled objects Surface allocated, outside the generated mocks and
+// testify. The total is not divided by runs: the tiny allocator profiles one
+// sample per 16-byte block, so a small allocation per run shows up only a few
+// times. testify records
+// every call (caller info, argument diffs), so testing.AllocsPerRun would
+// count the mocks; the heap profile keeps the stack of every allocation, and
+// only stacks through Surface and not through a mock
+// count (the runtime and the profiler itself allocate too).
+func allocsOutsideMocks(t *testing.T, runs int, fn func()) int64 {
+	t.Helper()
+	old := runtime.MemProfileRate
+	runtime.MemProfileRate = 1
+	defer func() { runtime.MemProfileRate = old }()
+	before := heapByStack()
+	for range runs {
+		fn()
+	}
+	after := heapByStack()
+	var n int64
+	for stack, objs := range after {
+		if d := objs - before[stack]; d > 0 && strings.Contains(stack, "gui.(*Surface[") && !throughMock(stack) {
+			n += d
+			t.Logf("allocation outside mocks:\n%s", stack)
+		}
+	}
+	return n
+}
+
+// heapByStack returns the cumulative allocated objects of each heap profile
+// stack, as text.
+func heapByStack() map[string]int64 {
+	runtime.GC() // the profile publishes allocations after a GC cycle
+	runtime.GC()
+	var recs []runtime.MemProfileRecord
+	n, _ := runtime.MemProfile(nil, true)
+	for {
+		recs = make([]runtime.MemProfileRecord, n+64)
+		var ok bool
+		if n, ok = runtime.MemProfile(recs, true); ok {
+			recs = recs[:n]
+			break
+		}
+	}
+	out := make(map[string]int64, len(recs))
+	for _, r := range recs {
+		var b strings.Builder
+		frames := runtime.CallersFrames(r.Stack())
+		for {
+			f, more := frames.Next()
+			b.WriteString(f.Function)
+			b.WriteByte('\n')
+			if !more {
+				break
+			}
+		}
+		out[b.String()] += r.AllocObjects
+	}
+	return out
+}
+
+func throughMock(stack string) bool {
+	return strings.Contains(stack, "github.com/stretchr/testify") || strings.Contains(stack, "gui.(*mock")
+}
+
+// TestAllocSurface checks that the steady-state paths of Surface allocate
+// nothing outside the mocks they call.
+func TestAllocSurface(t *testing.T) {
+	skipUnderRace(t)
+	h := built(t, Config{InputRegion: true, OnInput: func(*nefergui.Input) bool { return false }}, 1)
+	r, surf := h.rs[0], h.surf
+	r.EXPECT().Input(mock.Anything).Return(true)
+	r.EXPECT().Released(mock.Anything).Return(nil)
+	surf.EXPECT().Present(mock.Anything).Return(nil)
+	frame := nefergui.Output{Buffer: 1, Damage: []nefergui.Rect{{Width: 4, Height: 4}}}
+	presenting := func(out *nefergui.Output) (bool, error) { *out = frame; return true, nil }
+	idle := func(*nefergui.Output) (bool, error) { return false, nil }
+	pev := neferclient.PointerEvent{Kind: neferclient.PointerAxis, DY: 3, Source: neferclient.AxisSourceFinger}
+	press := neferclient.PointerEvent{Kind: neferclient.PointerButton, Pressed: true}
+	kev := neferclient.KeyEvent{Keysym: 0x61, Text: []byte("a"), Pressed: true}
+	h.s.ModifiersChanged(neferclient.ModShift)
+	watch := uint64(testID)<<32 | 1
+
+	cases := []struct {
+		name string
+		run  func()
+	}{
+		{"draw no change",
+			func() { h.s.render = idle; _ = h.s.Draw() }},
+		{"present without a new buffer",
+			func() { h.s.render = presenting; h.s.Frame(); _ = h.s.Draw() }},
+		{"pointer",
+			func() { h.s.Pointer(&pev); h.s.Pointer(&press) }},
+		{"key",
+			func() { h.s.Key(&kev) }},
+		{"fdready",
+			func() { h.s.FDReady(watch) }},
+	}
+	for _, c := range cases {
+		c.run() // warm up: grow reused buffers once
+		assert.Zero(t, allocsOutsideMocks(t, 100, c.run), c.name)
+	}
+	require.NoError(t, h.s.Draw())
 }
