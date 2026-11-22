@@ -10,7 +10,7 @@ import (
 )
 
 // pendingRetry is how long Draw waits before retrying a frame that waits for
-// a free buffer.
+// the GPU (Renderer.Pending).
 const pendingRetry = 2 * time.Millisecond
 
 // Config sets up a [Surface].
@@ -369,7 +369,7 @@ func (s *Surface[T]) resize() {
 	s.r.Resize(int(float64(w)/s.zoom), int(float64(h)/s.zoom), scale*s.zoom)
 }
 
-// arm sets the timer for a frame waiting on a buffer or the next animation
+// arm sets the timer for a frame waiting on the GPU or the next animation
 // deadline, and stops it otherwise. After a stalled Render (no free buffer)
 // a deadline already due would fire at once and spin Draw; only a future
 // deadline is armed then, and the release fd (FDReady) wakes the loop.
