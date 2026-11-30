@@ -117,7 +117,14 @@ func isClosed(err error) bool {
 }
 
 // readFull fills b, keeping the descriptors that come along.
+// Without keepFDs it passes no control buffer, so the kernel discards the
+// descriptors and they never show up in this process's fd table.
 func (s *wireServer) readFull(b, oob []byte) error {
+	s.mu.Lock()
+	if !s.keepFDs {
+		oob = nil
+	}
+	s.mu.Unlock()
 	for n := 0; n < len(b); {
 		m, oobn, _, _, err := s.conn.ReadMsgUnix(b[n:], oob)
 		if oobn > 0 {
