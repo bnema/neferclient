@@ -15,7 +15,8 @@ import (
 // A read stays pending until a later Dispatch, also when its context is
 // cancelled. NeferGUI cancels the previous paste before it starts the next,
 // so only a burst of more than four pastes between two Dispatch calls fails,
-// and NeferGUI reports that error like any other paste error.
+// with neferclient.ErrClipboardBusy, which NeferGUI reports like any other
+// paste error.
 type Clipboard struct {
 	seat clipboardSeat
 }

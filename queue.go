@@ -63,7 +63,7 @@ const (
 	// Data device events carry the wl_data_device generation in version. id
 	// is a wl_data_offer object id, 0 for none.
 	evDataOffer     // id: a new offer waits in Seat.clip.in
-	evDataMime      // id, flags = mimeText* bit of one offered type
+	evDataMime      // id, flags = textMimes bit of one offered type
 	evDataSelection // id (0: the selection was cleared)
 	evDndEnter      // id
 	evDndEnd        // leave or drop
@@ -121,8 +121,9 @@ func (e *event) setName(s string) {
 
 func (e *event) nameBytes() []byte { return e.name[:e.nameLen] }
 
-// queue is the bounded hand-off between producers (the reader goroutine and
-// the epoll goroutine) and the owner goroutine, plus the reader pause gate.
+// queue is the bounded hand-off between producers (the reader goroutine, the
+// epoll goroutine and clipboard read-cancel callbacks, which post fd-less
+// events only) and the owner goroutine, plus the reader pause gate.
 //
 // A producer facing a full ring waits on cond; Dispatch releases it as it
 // drains. A pause request also releases it: while pausing, producers park
@@ -341,7 +342,8 @@ func (q *queue) hasLocked(gen uint32) bool {
 }
 
 // closeFDs closes the descriptors owned by events nobody will drain. Only
-// valid once both producers have stopped.
+// valid once the reader and epoll goroutines have stopped; read-cancel
+// callbacks post no descriptors, and post drops events after stop.
 func (q *queue) closeFDs() {
 	q.mu.Lock()
 	for i := range q.n {

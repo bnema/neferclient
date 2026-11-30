@@ -16,28 +16,17 @@ import (
 // Version 3 adds the drag-and-drop actions; 4 only adds the manager release.
 const maxDataDeviceVersion = 3
 
-// Text MIME types of an offer, one bit each. A lower bit is a better type.
-const (
-	mimeTextUTF8   uint32 = 1 << iota // text/plain;charset=utf-8
-	mimeTextPlain                     // text/plain
-	mimeUTF8String                    // UTF8_STRING
-	mimeTEXT                          // TEXT
-	mimeSTRING                        // STRING
-)
+// textMimes are the text types, best first. Our source offers all of them
+// with the same UTF-8 bytes; an offer's types are a bit set where bit i
+// stands for textMimes[i].
+var textMimes = [...]string{"text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "TEXT", "STRING"}
 
-// textMime classifies an offered MIME type; 0 means not text we read.
+// textMime returns the bit of an offered MIME type; 0 means not text we read.
 func textMime(m string) uint32 {
-	switch m {
-	case "text/plain;charset=utf-8":
-		return mimeTextUTF8
-	case "text/plain":
-		return mimeTextPlain
-	case "UTF8_STRING":
-		return mimeUTF8String
-	case "TEXT":
-		return mimeTEXT
-	case "STRING":
-		return mimeSTRING
+	for i, t := range textMimes {
+		if m == t {
+			return 1 << i
+		}
 	}
 	return 0
 }
@@ -45,7 +34,7 @@ func textMime(m string) uint32 {
 // clipOffer is a wl_data_offer owned by the owner goroutine.
 type clipOffer struct {
 	proxy *wayland.DataOffer // nil: no offer
-	mimes uint32             // mimeText* bits
+	mimes uint32             // textMimes bits
 }
 
 func (o *clipOffer) destroy() {
@@ -83,7 +72,7 @@ type clipState struct {
 	ready  bool   // a read holds an outcome for the next Dispatch
 	tag    uint32 // last epoll tag of a transfer or read; never 0
 	seq    uint64 // transfer start order, to evict the oldest
-	epfd   int    // the connection's epoll set, for unregistering transfers
+	epfd   int    // the connection's epoll set, for unregistering transfer and read pipes; -1 after Close
 	q      *queue // wakes Dispatch for settled reads
 }
 
@@ -103,16 +92,26 @@ type transfer struct {
 	seq   uint64
 }
 
-// ErrNoClipboard reports that the compositor offers no wl_data_device_manager
-// global or that the connection has no seat.
-var ErrNoClipboard = errors.New("neferclient: clipboard unavailable")
+// Clipboard errors.
+var (
+	// ErrNoClipboard reports that the compositor offers no
+	// wl_data_device_manager global or that the connection has no seat.
+	ErrNoClipboard = errors.New("neferclient: clipboard unavailable")
+	// ErrNoInputSerial reports a copy before any key press or pointer button
+	// on this connection's surfaces.
+	ErrNoInputSerial = errors.New("neferclient: no input serial for the clipboard yet")
+	// ErrClipboardBusy reports that 4 clipboard reads are already pending.
+	ErrClipboardBusy = errors.New("neferclient: too many clipboard reads")
+)
 
 // SetClipboardText copies text (the caller may reuse its slice) and offers it
 // as the clipboard selection with the MIME types text/plain;charset=utf-8,
-// text/plain, UTF8_STRING, TEXT and STRING. It uses the serial of the latest key press or
-// pointer button on this connection's surfaces and replaces any previous offer
-// from this connection. It returns ErrNoClipboard, ErrClosed, or an error when
-// no input serial is known yet. It must be called on the owner goroutine.
+// text/plain, UTF8_STRING, TEXT and STRING. It uses the serial of the latest
+// key press or pointer button on this connection's surfaces and replaces any
+// previous offer from this connection. It returns ErrClosed, ErrNoClipboard,
+// ErrNoInputSerial or a protocol error. It must be called on the owner
+// goroutine. The data device is bound with the seat, so the current selection
+// is known before the first copy or paste.
 func (s *Seat) SetClipboardText(text []byte) error {
 	if s == nil || s.c.closed {
 		return ErrClosed
@@ -122,13 +121,13 @@ func (s *Seat) SetClipboardText(text []byte) error {
 		return ErrNoClipboard
 	}
 	if s.inputSerial == 0 {
-		return errors.New("neferclient: set clipboard: no input serial yet")
+		return ErrNoInputSerial
 	}
 	src, err := cs.mgr.CreateDataSource()
 	if err != nil {
 		return fmt.Errorf("neferclient: create wl_data_source: %w", err)
 	}
-	for _, m := range sourceMimes {
+	for _, m := range textMimes {
 		if err := src.Offer(m); err != nil {
 			_ = src.Destroy()
 			return fmt.Errorf("neferclient: offer %s: %w", m, err)
@@ -153,9 +152,6 @@ func (s *Seat) SetClipboardText(text []byte) error {
 	cs.src, cs.srcGen, cs.text = src, gen, bytes.Clone(text)
 	return nil
 }
-
-// sourceMimes are the types our source offers; all get the same UTF-8 bytes.
-var sourceMimes = [...]string{"text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "TEXT", "STRING"}
 
 // bindDataDevice binds wl_data_device_manager and creates the seat's data
 // device at once, so the selection sent with the first keyboard enter is not
@@ -270,12 +266,17 @@ func (s *Seat) applyData(ev *event) {
 }
 
 // releaseData destroys every offer and the data device. The manager stays
-// bound: it does not depend on the seat.
+// bound: it does not depend on the seat. The device is detached first, so a
+// deliver that runs during the cleanup and copies or pastes again gets
+// ErrNoClipboard.
 func (s *Seat) releaseData() {
 	cs := &s.clip
-	if cs.device == nil {
+	d := cs.device
+	if d == nil {
 		return
 	}
+	cs.device = nil
+	cs.gen++
 	cs.sel.destroy()
 	cs.dnd.destroy()
 	cs.dropSource()
@@ -292,12 +293,10 @@ func (s *Seat) releaseData() {
 	}
 	cs.mu.Unlock()
 	if cs.ver >= 2 {
-		_ = cs.device.Release()
+		_ = d.Release()
 	} else {
-		s.c.wlctx.Unregister(cs.device)
+		_ = s.c.wlctx.Abandon(d) // no destructor: a zombie drops late events
 	}
-	cs.device = nil
-	cs.gen++
 }
 
 func (cs *clipState) dropSource() {
@@ -354,8 +353,9 @@ func (c *Conn) startTransfer(fd int, data []byte, h Handler) {
 	c.pump(slot, h)
 }
 
-// clipReady continues the transfer that epoll reported writable. A stale
-// event (its transfer is gone) matches no tag and is ignored.
+// clipReady continues the transfer (writable) or read (readable) whose pipe
+// epoll reported. A stale event (its pipe is gone) matches no tag and is
+// ignored.
 func (c *Conn) clipReady(ev *event, h Handler) {
 	if c.seat == nil {
 		return
@@ -425,11 +425,18 @@ func (cs *clipState) finish(t *transfer) {
 	if !t.live {
 		return
 	}
-	if t.armed && cs.epfd >= 0 {
-		_ = unix.EpollCtl(cs.epfd, unix.EPOLL_CTL_DEL, t.fd, nil)
-	}
-	_ = unix.Close(t.fd)
+	cs.closeFD(t.fd, t.armed)
 	*t = transfer{}
+}
+
+// closeFD closes a transfer or read pipe. An armed fd leaves the epoll set
+// first, so its number cannot be misrouted once reused; after Close the
+// epoll set is gone and the fd is just closed.
+func (cs *clipState) closeFD(fd int, armed bool) {
+	if armed && cs.epfd >= 0 {
+		_ = unix.EpollCtl(cs.epfd, unix.EPOLL_CTL_DEL, fd, nil)
+	}
+	_ = unix.Close(fd)
 }
 
 // closeTransfers closes every transfer.

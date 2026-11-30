@@ -78,7 +78,7 @@ func copySetup(t *testing.T, text []byte) (*neferclient.Conn, *dataPeer, uint32)
 
 func TestClipboardSetNeedsSerial(t *testing.T) {
 	c, _, _, _ := clipSetup(t)
-	require.Error(t, c.Seat().SetClipboardText([]byte("x")))
+	require.ErrorIs(t, c.Seat().SetClipboardText([]byte("x")), neferclient.ErrNoInputSerial)
 }
 
 func TestClipboardSetWithoutDevice(t *testing.T) {

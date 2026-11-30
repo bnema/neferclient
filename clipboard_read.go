@@ -10,16 +10,15 @@ import (
 )
 
 // maxReads bounds concurrent clipboard reads, counting the ones whose outcome
-// waits for the next Dispatch. A read beyond it is rejected synchronously.
+// waits for the next Dispatch. A read beyond it gets ErrClipboardBusy.
 const maxReads = 4
-
-var errTooManyReads = errors.New("neferclient: too many clipboard reads")
 
 // readChunk is the first buffer size of a read; it grows up to limit+1.
 const readChunk = 4096
 
-// clipRead is one ReadClipboardText in progress. fd is the pipe's read end,
-// -1 once the outcome is known (done) and waits for the next Dispatch.
+// clipRead is one ReadClipboardText in progress. fd is the pipe's read end
+// (always in the epoll set while open), -1 once the outcome is known (done)
+// and waits for the next Dispatch.
 type clipRead struct {
 	live    bool
 	fd      int
@@ -37,16 +36,16 @@ type clipRead struct {
 
 // ReadClipboardText starts reading the current clipboard selection as text.
 // It returns an error synchronously only when the read cannot start:
-// ErrClosed, ErrNoClipboard, a negative limit, a nil deliver, or 4 reads
-// already pending.
+// ErrClosed, ErrNoClipboard, ErrClipboardBusy (4 reads already pending), a
+// negative limit or a nil deliver.
 //
 // deliver is called exactly once, later, on the owner goroutine, from
 // Dispatch (or from Close): never from within ReadClipboardText. It gets at
 // most limit+1 bytes (so the caller can detect oversize data); (nil, nil) when
 // there is no selection, it offers no text type, or it is empty; ctx.Err()
 // when ctx is done first; ErrClosed when the seat or connection goes away
-// first; or a read error. The caller must not retain deliver across calls. It
-// must be called on the owner goroutine.
+// while the read is in flight; or a read error. The delivered slice belongs
+// to the caller. ReadClipboardText must be called on the owner goroutine.
 func (s *Seat) ReadClipboardText(ctx context.Context, limit int, deliver func([]byte, error)) error {
 	if s == nil || s.c.closed {
 		return ErrClosed
@@ -62,7 +61,7 @@ func (s *Seat) ReadClipboardText(ctx context.Context, limit int, deliver func([]
 	}
 	r := cs.freeRead()
 	if r == nil {
-		return errTooManyReads
+		return ErrClipboardBusy
 	}
 	tag, _ := cs.next()
 	*r = clipRead{live: true, fd: -1, tag: tag, limit: limit, deliver: deliver, ctx: ctx}
@@ -75,41 +74,50 @@ func (s *Seat) ReadClipboardText(ctx context.Context, limit int, deliver func([]
 		cs.settle(r, nil, nil)
 		return nil
 	}
+	fd, err := s.c.openReceive(mime, tag)
+	if err != nil {
+		cs.settle(r, nil, fmt.Errorf("neferclient: read clipboard: %w", err))
+		return nil
+	}
+	r.fd = fd
+	q := s.c.q
+	r.stop = context.AfterFunc(ctx, func() { q.post(&event{kind: evClipCancel, id: tag}) })
+	return nil
+}
+
+// openReceive asks the selection offer to write mime into a new pipe and
+// returns the read end, non-blocking and armed in epoll with tag. On error
+// every descriptor is closed.
+func (c *Conn) openReceive(mime string, tag uint32) (int, error) {
+	cs := &c.seat.clip
 	// Only our end is non-blocking: the flag travels with the descriptor,
 	// and a source app doing blocking writes must not see EAGAIN.
 	var p [2]int
 	if err := unix.Pipe2(p[:], unix.O_CLOEXEC); err != nil {
-		cs.settle(r, nil, fmt.Errorf("neferclient: read clipboard: %w", err))
-		return nil
+		return -1, err
 	}
 	if err := unix.SetNonblock(p[0], true); err != nil {
 		_ = unix.Close(p[0])
 		_ = unix.Close(p[1])
-		cs.settle(r, nil, fmt.Errorf("neferclient: read clipboard: %w", err))
-		return nil
+		return -1, err
 	}
 	// wlturbo sends the request with sendmsg at once and closes the
 	// descriptors itself once it is sent; on error they stay ours.
 	if err := cs.sel.proxy.Receive(mime, p[1]); err != nil {
 		_ = unix.Close(p[0])
 		_ = unix.Close(p[1])
-		cs.settle(r, nil, fmt.Errorf("neferclient: read clipboard: %w", err))
-		return nil
+		return -1, err
 	}
-	if err := s.c.armFDTag(p[0], unix.EPOLL_CTL_ADD, unix.EPOLLIN, tag); err != nil {
+	if err := c.armFDTag(p[0], unix.EPOLL_CTL_ADD, unix.EPOLLIN, tag); err != nil {
 		_ = unix.Close(p[0])
-		cs.settle(r, nil, err)
-		return nil
+		return -1, err
 	}
-	r.fd = p[0]
-	q := s.c.q
-	r.stop = context.AfterFunc(ctx, func() { q.post(&event{kind: evClipCancel, id: tag}) })
-	return nil
+	return p[0], nil
 }
 
 // bestMime returns the best text type in mimes, "" for none.
 func bestMime(mimes uint32) string {
-	for i, m := range sourceMimes {
+	for i, m := range textMimes {
 		if mimes&(1<<i) != 0 {
 			return m
 		}
@@ -143,10 +151,7 @@ func (cs *clipState) closeRead(r *clipRead) {
 		r.stop = nil
 	}
 	if r.fd >= 0 {
-		if cs.epfd >= 0 {
-			_ = unix.EpollCtl(cs.epfd, unix.EPOLL_CTL_DEL, r.fd, nil)
-		}
-		_ = unix.Close(r.fd)
+		cs.closeFD(r.fd, true)
 		r.fd = -1
 	}
 }
@@ -184,10 +189,16 @@ func (cs *clipState) cancelRead(tag uint32) {
 	}
 }
 
-// closeReads ends every read with ErrClosed.
+// closeReads ends every read: a settled one with its outcome, one in flight
+// with ErrClosed.
 func (cs *clipState) closeReads() {
 	for i := range cs.reads {
-		if r := &cs.reads[i]; r.live {
+		r := &cs.reads[i]
+		switch {
+		case !r.live:
+		case r.done:
+			cs.end(r, r.data, r.err)
+		default:
 			cs.end(r, nil, ErrClosed)
 		}
 	}

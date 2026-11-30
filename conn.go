@@ -395,7 +395,7 @@ func (c *Conn) apply(ev *event, h Handler) {
 			c.commitOutput(o, h)
 		}
 	case evFDReady:
-		if ev.id != 0 { // tagged: a clipboard transfer, never a watched fd
+		if ev.id != 0 { // tagged: a clipboard transfer or read pipe, never a watched fd
 			c.clipReady(ev, h)
 			return
 		}

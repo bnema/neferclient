@@ -175,7 +175,7 @@ func TestClipboardReadBounded(t *testing.T) {
 	for range 4 {
 		require.NoError(t, c.Seat().ReadClipboardText(context.Background(), 4, r.deliver))
 	}
-	require.Error(t, c.Seat().ReadClipboardText(context.Background(), 4, r.deliver))
+	require.ErrorIs(t, c.Seat().ReadClipboardText(context.Background(), 4, r.deliver), neferclient.ErrClipboardBusy)
 	require.NoError(t, c.Dispatch(neferclient.NopHandler{}))
 	require.Equal(t, 4, r.n)
 	require.NoError(t, c.Seat().ReadClipboardText(context.Background(), 4, r.deliver))
