@@ -277,7 +277,7 @@ func (c *Conn) epollLoop() {
 			if evs[i].Fd == int32(c.efd) {
 				return
 			}
-			e := event{kind: evFDReady, fd: evs[i].Fd}
+			e := event{kind: evFDReady, fd: evs[i].Fd, id: uint32(evs[i].Pad)}
 			c.q.post(&e)
 		}
 	}
@@ -389,6 +389,10 @@ func (c *Conn) apply(ev *event, h Handler) {
 			c.commitOutput(o, h)
 		}
 	case evFDReady:
+		if ev.id != 0 { // tagged: a clipboard transfer, never a watched fd
+			c.clipReady(ev, h)
+			return
+		}
 		if c.seatTimer(ev.fd) {
 			c.seatRepeat(h)
 			return
@@ -575,8 +579,13 @@ func (c *Conn) UnwatchFD(fd int) error {
 }
 
 // armFD (re)arms fd for the given epoll events; EPOLLONESHOT is always added.
-func (c *Conn) armFD(fd, op int, events uint32) error {
-	ev := unix.EpollEvent{Events: events | unix.EPOLLONESHOT, Fd: int32(fd)}
+func (c *Conn) armFD(fd, op int, events uint32) error { return c.armFDTag(fd, op, events, 0) }
+
+// armFDTag is armFD with a tag in the upper half of the epoll data. The
+// readiness event carries it in id; untagged fds (tag 0) are the seat timer
+// and watched fds.
+func (c *Conn) armFDTag(fd, op int, events, tag uint32) error {
+	ev := unix.EpollEvent{Events: events | unix.EPOLLONESHOT, Fd: int32(fd), Pad: int32(tag)}
 	if err := unix.EpollCtl(c.epfd, op, fd, &ev); err != nil {
 		return fmt.Errorf("neferclient: watch fd %d: %w", fd, err)
 	}

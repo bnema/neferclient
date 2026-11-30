@@ -20,7 +20,7 @@ const (
 	evOutputScale                       // a = factor, global
 	evOutputMode                        // flags, a = width, b = height, global
 	evOutputDone                        // global
-	evFDReady                           // fd (epoll data)
+	evFDReady                           // fd, id = tag (epoll data)
 
 	// Surface events. id is the wl_surface object id (SurfaceID).
 	evPing               // serial (xdg_wm_base)
@@ -67,6 +67,10 @@ const (
 	evDataSelection // id (0: the selection was cleared)
 	evDndEnter      // id
 	evDndEnd        // leave or drop
+
+	// Data source events carry the source generation in version.
+	evSourceSend      // fd = owned descriptor to write the text to
+	evSourceCancelled //
 )
 
 // evPtrAxis flags: the low byte is AxisSource, then the per-axis stops.
@@ -95,7 +99,9 @@ type event struct {
 
 // hasFD reports whether the event owns a received descriptor that must be
 // closed if the event is dropped.
-func (e *event) hasFD() bool { return (e.kind == evFeedbackTable || e.kind == evKbKeymap) && e.fd >= 0 }
+func (e *event) hasFD() bool {
+	return (e.kind == evFeedbackTable || e.kind == evKbKeymap || e.kind == evSourceSend) && e.fd >= 0
+}
 
 func (e *event) closeFD() {
 	if e.hasFD() {

@@ -20,6 +20,13 @@ type dataPeer struct {
 	mu        sync.Mutex
 	device    uint32
 	destroyed []uint32
+	reqs      []wireReq // requests on client objects after setup
+}
+
+type wireReq struct {
+	obj  uint32
+	op   uint16
+	body []byte
 }
 
 func clipSetup(t *testing.T) (*neferclient.Conn, *wireServer, *dataPeer, *neferclient.Surface) {
@@ -37,6 +44,7 @@ func clipSetup(t *testing.T) (*neferclient.Conn, *wireServer, *dataPeer, *neferc
 		if obj >= 0xff000000 && op == 2 && len(body) == 0 {
 			p.destroyed = append(p.destroyed, obj)
 		}
+		p.reqs = append(p.reqs, wireReq{obj, op, slices.Clone(body)})
 	}
 	srv.mu.Unlock()
 	require.NotZero(t, mgr)

@@ -59,3 +59,13 @@ func (s *Seat) ClipboardState() (device bool, sel, mimes, dnd uint32, fresh int,
 
 // SeatErr returns the pending seat bind failure.
 func (c *Conn) SeatErr() error { return c.seatErr }
+
+// ClipboardTransfers returns the number of clipboard writes in progress.
+func (s *Seat) ClipboardTransfers() (n int) {
+	for i := range s.clip.xfers {
+		if s.clip.xfers[i].live {
+			n++
+		}
+	}
+	return n
+}

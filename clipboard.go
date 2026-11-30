@@ -1,10 +1,13 @@
 package neferclient
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"sync"
+
+	"golang.org/x/sys/unix"
 
 	"bnema.dev/go-wayland-bindings/client/wayland"
 	"bnema.dev/wlturbo/wl"
@@ -72,6 +75,30 @@ type clipState struct {
 	fresh map[uint32]clipOffer // announced, not yet a selection or drag offer
 	sel   clipOffer            // current selection
 	dnd   clipOffer            // current drag-and-drop offer, never used
+
+	src    *wayland.DataSource // our current selection source, nil if none
+	srcGen uint32              // generation of src; bumped on every new source
+	text   []byte              // immutable copy offered by src; transfers share it
+	xfers  [maxTransfers]transfer
+	tag    uint32 // last transfer tag; never 0
+	seq    uint64 // transfer start order, to evict the oldest
+	epfd   int    // the connection's epoll set, for unregistering transfers
+}
+
+// maxTransfers bounds concurrent clipboard writes: a peer that never reads
+// cannot hold descriptors forever, the oldest is closed for a new one.
+const maxTransfers = 8
+
+// transfer writes data to a receiver's pipe without blocking. A slot with
+// live false is free.
+type transfer struct {
+	live  bool
+	fd    int
+	tag   uint32 // epoll tag of fd, matched against evFDReady.id
+	armed bool   // fd is in the epoll set
+	data  []byte
+	off   int
+	seq   uint64
 }
 
 // ErrNoClipboard reports that the compositor offers no wl_data_device_manager
@@ -88,8 +115,45 @@ func (s *Seat) SetClipboardText(text []byte) error {
 	if s == nil || s.c.closed {
 		return ErrClosed
 	}
-	return ErrNoClipboard
+	cs := &s.clip
+	if cs.device == nil {
+		return ErrNoClipboard
+	}
+	if s.inputSerial == 0 {
+		return errors.New("neferclient: set clipboard: no input serial yet")
+	}
+	src, err := cs.mgr.CreateDataSource()
+	if err != nil {
+		return fmt.Errorf("neferclient: create wl_data_source: %w", err)
+	}
+	for _, m := range sourceMimes {
+		if err := src.Offer(m); err != nil {
+			_ = src.Destroy()
+			return fmt.Errorf("neferclient: offer %s: %w", m, err)
+		}
+	}
+	gen, q := cs.srcGen+1, s.c.q
+	src.OnSend(func(_ string, fd *wl.OwnedFD) {
+		n, err := fd.Take()
+		if err != nil {
+			return
+		}
+		q.post(&event{kind: evSourceSend, version: gen, fd: int32(n)})
+	})
+	src.OnCancelled(func() { q.post(&event{kind: evSourceCancelled, version: gen}) })
+	if err := cs.device.SetSelection(src, s.inputSerial); err != nil {
+		_ = src.Destroy()
+		return fmt.Errorf("neferclient: set selection: %w", err)
+	}
+	if cs.src != nil {
+		_ = cs.src.Destroy()
+	}
+	cs.src, cs.srcGen, cs.text = src, gen, bytes.Clone(text)
+	return nil
 }
+
+// sourceMimes are the types our source offers; all get the same UTF-8 bytes.
+var sourceMimes = [...]string{"text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "TEXT", "STRING"}
 
 // ReadClipboardText starts reading the current clipboard selection as text.
 // It returns an error synchronously only when the read cannot start:
@@ -123,6 +187,7 @@ func (s *Seat) bindDataDevice() error {
 	cs := &s.clip
 	cs.mgr, cs.ver = m, v
 	cs.in = make(map[uint32]*wayland.DataOffer)
+	cs.epfd = c.epfd
 	cs.fresh = make(map[uint32]clipOffer)
 	c.pause() // handlers go on before any device event is read
 	defer c.resume()
@@ -228,6 +293,8 @@ func (s *Seat) releaseData() {
 	}
 	cs.sel.destroy()
 	cs.dnd.destroy()
+	cs.dropSource()
+	cs.closeTransfers()
 	for id, o := range cs.fresh {
 		o.destroy()
 		delete(cs.fresh, id)
@@ -245,4 +312,131 @@ func (s *Seat) releaseData() {
 	}
 	cs.device = nil
 	cs.gen++
+}
+
+func (cs *clipState) dropSource() {
+	if cs.src != nil {
+		_ = cs.src.Destroy()
+	}
+	cs.src, cs.text = nil, nil
+	cs.srcGen++
+}
+
+// applySource handles our data source events on the owner.
+func (s *Seat) applySource(ev *event, h Handler) {
+	cs := &s.clip
+	live := cs.src != nil && ev.version == cs.srcGen
+	switch ev.kind {
+	case evSourceSend:
+		fd := int(ev.fd)
+		ev.fd = -1 // owned from here on
+		if !live {
+			_ = unix.Close(fd)
+			return
+		}
+		s.c.startTransfer(fd, cs.text, h)
+	case evSourceCancelled:
+		if live {
+			cs.dropSource()
+		}
+	}
+}
+
+// startTransfer writes data to fd, finishing later through epoll if the pipe
+// is full.
+func (c *Conn) startTransfer(fd int, data []byte, h Handler) {
+	cs := &c.seat.clip
+	if err := unix.SetNonblock(fd, true); err != nil {
+		_ = unix.Close(fd)
+		h.Error(fmt.Errorf("neferclient: clipboard transfer: %w", err))
+		return
+	}
+	slot := &cs.xfers[0]
+	for i := range cs.xfers {
+		t := &cs.xfers[i]
+		if !t.live {
+			slot = t
+			break
+		}
+		if t.seq < slot.seq {
+			slot = t
+		}
+	}
+	cs.finish(slot) // no-op on a free slot; else the oldest is evicted
+	cs.tag++
+	if cs.tag == 0 {
+		cs.tag = 1
+	}
+	cs.seq++
+	*slot = transfer{live: true, fd: fd, tag: cs.tag, data: data, seq: cs.seq}
+	c.pump(slot, h)
+}
+
+// clipReady continues the transfer that epoll reported writable. A stale
+// event (its transfer is gone) matches no tag and is ignored.
+func (c *Conn) clipReady(ev *event, h Handler) {
+	if c.seat == nil {
+		return
+	}
+	cs := &c.seat.clip
+	for i := range cs.xfers {
+		if t := &cs.xfers[i]; t.live && t.tag == ev.id && int32(t.fd) == ev.fd {
+			c.pump(t, h)
+			return
+		}
+	}
+}
+
+// pump writes as much as the pipe takes, then re-arms for EPOLLOUT or
+// finishes. EPIPE (the receiver went away) is not an error for the caller.
+func (c *Conn) pump(t *transfer, h Handler) {
+	cs := &c.seat.clip
+	for t.off < len(t.data) {
+		n, err := unix.Write(t.fd, t.data[t.off:])
+		switch {
+		case err == nil:
+			t.off += n
+			continue
+		case errors.Is(err, unix.EINTR):
+			continue
+		case errors.Is(err, unix.EAGAIN):
+			op := unix.EPOLL_CTL_ADD
+			if t.armed {
+				op = unix.EPOLL_CTL_MOD
+			}
+			if err := c.armFDTag(t.fd, op, unix.EPOLLOUT, t.tag); err != nil {
+				cs.finish(t)
+				h.Error(fmt.Errorf("neferclient: clipboard transfer: %w", err))
+				return
+			}
+			t.armed = true
+			return
+		case errors.Is(err, unix.EPIPE):
+		default:
+			h.Error(fmt.Errorf("neferclient: clipboard transfer: %w", err))
+		}
+		break
+	}
+	cs.finish(t)
+}
+
+// finish unregisters and closes a transfer and frees its slot. The fd leaves
+// the epoll set before it is closed, so its number cannot be misrouted once
+// reused.
+func (cs *clipState) finish(t *transfer) {
+	if !t.live {
+		return
+	}
+	if t.armed && cs.epfd >= 0 {
+		_ = unix.EpollCtl(cs.epfd, unix.EPOLL_CTL_DEL, t.fd, nil)
+	}
+	_ = unix.Close(t.fd)
+	*t = transfer{}
+}
+
+// closeTransfers closes every transfer.
+func (cs *clipState) closeTransfers() {
+	for i := range cs.xfers {
+		cs.finish(&cs.xfers[i])
+	}
 }
