@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
@@ -89,7 +90,10 @@ func TestClipboardReadBestMime(t *testing.T) {
 	require.NoError(t, c.Seat().ReadClipboardText(context.Background(), 10, r.deliver))
 	mime, w := p.received(c, 0xff000011)
 	require.Equal(t, "text/plain", mime)
-	_, err := unix.Write(w, []byte("héllo"))
+	fl, err := unix.FcntlInt(uintptr(w), unix.F_GETFL, 0)
+	require.NoError(t, err)
+	require.Zero(t, fl&unix.O_NONBLOCK, "the source gets a blocking write end")
+	_, err = unix.Write(w, []byte("héllo"))
 	require.NoError(t, err)
 	require.NoError(t, unix.Close(w))
 	dispatchUntil(t, c, neferclientmocks.NewMockHandler(t), func() bool { return r.n > 0 })
@@ -203,4 +207,61 @@ func TestClipboardSelfRoundTrip(t *testing.T) {
 	require.NoError(t, r.err)
 	require.True(t, bytes.Equal(text, r.data), "got %d bytes", len(r.data))
 	require.Zero(t, c.Seat().ClipboardTransfers())
+}
+
+func TestClipboardReadSeatRemoved(t *testing.T) {
+	c, srv, p, _ := clipSetup(t)
+	p.selectOffer(c, 0xff000030, "text/plain")
+	var r pasteResult
+	require.NoError(t, c.Seat().ReadClipboardText(context.Background(), 4, r.deliver))
+	_, w := p.received(c, 0xff000030)
+	defer unix.Close(w)
+	srv.remove(seatGlobal)
+	require.NoError(t, c.Roundtrip())
+	dispatchUntil(t, c, neferclient.NopHandler{}, func() bool { return r.n > 0 })
+	require.Equal(t, 1, r.n)
+	require.ErrorIs(t, r.err, neferclient.ErrClosed)
+	_, err := unix.Write(w, []byte("x"))
+	require.ErrorIs(t, err, unix.EPIPE)
+}
+
+// TestClipboardReadCancelAndEOF queues EOF and cancellation for one Dispatch:
+// exactly one delivery.
+func TestClipboardReadCancelAndEOF(t *testing.T) {
+	c, _, p, _ := clipSetup(t)
+	p.selectOffer(c, 0xff000031, "text/plain")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var r pasteResult
+	require.NoError(t, c.Seat().ReadClipboardText(ctx, 4, r.deliver))
+	_, w := p.received(c, 0xff000031)
+	require.NoError(t, c.Dispatch(neferclient.NopHandler{}))
+	require.Zero(t, c.QueueLen())
+	_, err := unix.Write(w, []byte("ok"))
+	require.NoError(t, err)
+	require.NoError(t, unix.Close(w))
+	cancel()
+	deadline := time.Now().Add(5 * time.Second)
+	for c.QueueLen() < 2 {
+		require.True(t, time.Now().Before(deadline), "events never queued")
+		time.Sleep(time.Millisecond)
+	}
+	require.NoError(t, c.Dispatch(neferclient.NopHandler{}))
+	require.Equal(t, 1, r.n)
+	require.NoError(t, c.Dispatch(neferclient.NopHandler{}))
+	require.Equal(t, 1, r.n)
+}
+
+func TestClipboardReadOfferReplaced(t *testing.T) {
+	c, _, p, _ := clipSetup(t)
+	p.selectOffer(c, 0xff000032, "text/plain")
+	var r pasteResult
+	require.NoError(t, c.Seat().ReadClipboardText(context.Background(), 10, r.deliver))
+	_, w := p.received(c, 0xff000032)
+	p.selectOffer(c, 0xff000033, "text/plain")
+	_, err := unix.Write(w, []byte("kept"))
+	require.NoError(t, err)
+	require.NoError(t, unix.Close(w))
+	dispatchUntil(t, c, neferclient.NopHandler{}, func() bool { return r.n > 0 })
+	require.Equal(t, pasteResult{n: 1, data: []byte("kept")}, r)
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 
 	"golang.org/x/sys/unix"
 )
@@ -74,8 +75,16 @@ func (s *Seat) ReadClipboardText(ctx context.Context, limit int, deliver func([]
 		cs.settle(r, nil, nil)
 		return nil
 	}
+	// Only our end is non-blocking: the flag travels with the descriptor,
+	// and a source app doing blocking writes must not see EAGAIN.
 	var p [2]int
-	if err := unix.Pipe2(p[:], unix.O_CLOEXEC|unix.O_NONBLOCK); err != nil {
+	if err := unix.Pipe2(p[:], unix.O_CLOEXEC); err != nil {
+		cs.settle(r, nil, fmt.Errorf("neferclient: read clipboard: %w", err))
+		return nil
+	}
+	if err := unix.SetNonblock(p[0], true); err != nil {
+		_ = unix.Close(p[0])
+		_ = unix.Close(p[1])
 		cs.settle(r, nil, fmt.Errorf("neferclient: read clipboard: %w", err))
 		return nil
 	}
@@ -182,14 +191,16 @@ func (cs *clipState) closeReads() {
 			cs.end(r, nil, ErrClosed)
 		}
 	}
-	cs.ready = false
 }
 
 // pull reads what the pipe holds and delivers on EOF, at limit+1 bytes or on
 // an error; otherwise it re-arms for EPOLLIN.
 func (c *Conn) pull(r *clipRead) {
 	cs := &c.seat.clip
-	want := r.limit + 1
+	want := r.limit
+	if want < math.MaxInt {
+		want++
+	}
 	for {
 		if len(r.buf) == cap(r.buf) {
 			n := min(want, max(readChunk, 2*cap(r.buf)))
