@@ -1,6 +1,7 @@
 package gui
 
 import (
+	"context"
 	"time"
 
 	"bnema.dev/neferclient"
@@ -36,6 +37,12 @@ type cursorSetter interface {
 	SetCursor(shape neferclient.CursorShape) error
 }
 
+// clipboardSeat is the clipboard of *neferclient.Seat that Clipboard wraps.
+type clipboardSeat interface {
+	SetClipboardText(text []byte) error
+	ReadClipboardText(ctx context.Context, limit int, deliver func([]byte, error)) error
+}
+
 // renderer is the non-generic part of *nefergui.Renderer. Render is generic
 // over the model, so Surface holds it separately: a
 // newRenderer func(nefergui.RendererConfig) (renderer, func(*nefergui.Output) (bool, error), error)
@@ -53,8 +60,9 @@ type renderer interface {
 }
 
 var (
-	_ wlSurface    = (*neferclient.Surface)(nil)
-	_ fdWatcher    = (*neferclient.Conn)(nil)
-	_ cursorSetter = (*neferclient.Seat)(nil)
-	_ renderer     = (*nefergui.Renderer)(nil)
+	_ wlSurface     = (*neferclient.Surface)(nil)
+	_ fdWatcher     = (*neferclient.Conn)(nil)
+	_ cursorSetter  = (*neferclient.Seat)(nil)
+	_ clipboardSeat = (*neferclient.Seat)(nil)
+	_ renderer      = (*nefergui.Renderer)(nil)
 )
