@@ -2,7 +2,6 @@ package neferclient
 
 import (
 	"bytes"
-	"context"
 	"errors"
 	"fmt"
 	"sync"
@@ -80,9 +79,12 @@ type clipState struct {
 	srcGen uint32              // generation of src; bumped on every new source
 	text   []byte              // immutable copy offered by src; transfers share it
 	xfers  [maxTransfers]transfer
-	tag    uint32 // last transfer tag; never 0
+	reads  [maxReads]clipRead
+	ready  bool   // a read holds an outcome for the next Dispatch
+	tag    uint32 // last epoll tag of a transfer or read; never 0
 	seq    uint64 // transfer start order, to evict the oldest
 	epfd   int    // the connection's epoll set, for unregistering transfers
+	q      *queue // wakes Dispatch for settled reads
 }
 
 // maxTransfers bounds concurrent clipboard writes: a peer that never reads
@@ -155,23 +157,6 @@ func (s *Seat) SetClipboardText(text []byte) error {
 // sourceMimes are the types our source offers; all get the same UTF-8 bytes.
 var sourceMimes = [...]string{"text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "TEXT", "STRING"}
 
-// ReadClipboardText starts reading the current clipboard selection as text.
-// It returns an error synchronously only when the read cannot start:
-// ErrNoClipboard, ErrClosed, or a negative limit.
-//
-// deliver is called exactly once, later, from Dispatch on the owner goroutine:
-// with at most limit+1 bytes (so the caller can detect oversize data), with
-// (nil, nil) when the selection is empty or offers no text type, with
-// ctx.Err() when ctx is cancelled first, or with ErrClosed when the connection
-// closes first. The caller must not retain deliver across calls. It must be
-// called on the owner goroutine.
-func (s *Seat) ReadClipboardText(ctx context.Context, limit int, deliver func([]byte, error)) error {
-	if s == nil || s.c.closed {
-		return ErrClosed
-	}
-	return ErrNoClipboard
-}
-
 // bindDataDevice binds wl_data_device_manager and creates the seat's data
 // device at once, so the selection sent with the first keyboard enter is not
 // missed. Without the global the clipboard stays unavailable.
@@ -187,7 +172,7 @@ func (s *Seat) bindDataDevice() error {
 	cs := &s.clip
 	cs.mgr, cs.ver = m, v
 	cs.in = make(map[uint32]*wayland.DataOffer)
-	cs.epfd = c.epfd
+	cs.epfd, cs.q = c.epfd, c.q
 	cs.fresh = make(map[uint32]clipOffer)
 	c.pause() // handlers go on before any device event is read
 	defer c.resume()
@@ -295,6 +280,7 @@ func (s *Seat) releaseData() {
 	cs.dnd.destroy()
 	cs.dropSource()
 	cs.closeTransfers()
+	cs.closeReads()
 	for id, o := range cs.fresh {
 		o.destroy()
 		delete(cs.fresh, id)
@@ -363,12 +349,8 @@ func (c *Conn) startTransfer(fd int, data []byte, h Handler) {
 		}
 	}
 	cs.finish(slot) // no-op on a free slot; else the oldest is evicted
-	cs.tag++
-	if cs.tag == 0 {
-		cs.tag = 1
-	}
-	cs.seq++
-	*slot = transfer{live: true, fd: fd, tag: cs.tag, data: data, seq: cs.seq}
+	tag, seq := cs.next()
+	*slot = transfer{live: true, fd: fd, tag: tag, data: data, seq: seq}
 	c.pump(slot, h)
 }
 
@@ -385,6 +367,22 @@ func (c *Conn) clipReady(ev *event, h Handler) {
 			return
 		}
 	}
+	for i := range cs.reads {
+		if r := &cs.reads[i]; r.live && r.fd >= 0 && r.tag == ev.id && int32(r.fd) == ev.fd {
+			c.pull(r)
+			return
+		}
+	}
+}
+
+// next returns a fresh nonzero epoll tag and start sequence.
+func (cs *clipState) next() (tag uint32, seq uint64) {
+	cs.tag++
+	if cs.tag == 0 {
+		cs.tag = 1
+	}
+	cs.seq++
+	return cs.tag, cs.seq
 }
 
 // pump writes as much as the pipe takes, then re-arms for EPOLLOUT or

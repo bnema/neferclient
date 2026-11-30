@@ -552,6 +552,8 @@ func (c *Conn) applySeat(ev *event, h Handler) {
 		s.applyData(ev)
 	case evSourceSend, evSourceCancelled:
 		s.applySource(ev, h)
+	case evClipCancel:
+		s.clip.cancelRead(ev.id)
 	default:
 		if s.keyboard != nil && ev.version == s.kbGen {
 			s.applyKeyboard(ev, h)
@@ -710,6 +712,7 @@ func (c *Conn) closeSeat() {
 	if s := c.seat; s != nil {
 		s.clip.epfd = -1 // already closed: the transfers just close
 		s.clip.closeTransfers()
+		s.clip.closeReads()
 	}
 	if s := c.seat; s != nil && s.kb != nil {
 		s.kb.close()

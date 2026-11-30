@@ -31,6 +31,8 @@ type wireServer struct {
 	bound    map[uint32]boundObject // global name -> bound object
 	outputs  map[uint32]outputSpec
 	hook     func(obj uint32, op uint16, body []byte) // other requests, if set
+	keepFDs  bool                                     // keep received descriptors in fds; else close them
+	fds      []int                                    // descriptors received with requests, in order
 }
 
 type wireGlobal struct {
@@ -114,11 +116,67 @@ func isClosed(err error) bool {
 		errors.Is(err, unix.EPIPE) || errors.Is(err, unix.ECONNRESET)
 }
 
+// readFull fills b, keeping the descriptors that come along.
+func (s *wireServer) readFull(b, oob []byte) error {
+	for n := 0; n < len(b); {
+		m, oobn, _, _, err := s.conn.ReadMsgUnix(b[n:], oob)
+		if oobn > 0 {
+			msgs, perr := unix.ParseSocketControlMessage(oob[:oobn])
+			if perr == nil {
+				for _, msg := range msgs {
+					fds, ferr := unix.ParseUnixRights(&msg)
+					if ferr != nil {
+						continue
+					}
+					s.mu.Lock()
+					if s.keepFDs {
+						s.fds = append(s.fds, fds...)
+						fds = nil
+					}
+					s.mu.Unlock()
+					for _, fd := range fds {
+						_ = unix.Close(fd)
+					}
+				}
+			}
+		}
+		if err != nil {
+			return err
+		}
+		if m == 0 {
+			return io.EOF
+		}
+		n += m
+	}
+	return nil
+}
+
+// takeFD returns the oldest received descriptor, waiting for it.
+func (s *wireServer) takeFD() int {
+	s.t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		s.mu.Lock()
+		if len(s.fds) > 0 {
+			fd := s.fds[0]
+			s.fds = s.fds[1:]
+			s.mu.Unlock()
+			return fd
+		}
+		s.mu.Unlock()
+		if time.Now().After(deadline) {
+			s.t.Fatal("no descriptor received")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 func (s *wireServer) serve() {
 	var hdr [8]byte
+	var oob [64]byte
 	var buf []byte // reused: the peer must not allocate while draining
 	for {
-		if _, err := io.ReadFull(s.conn, hdr[:]); err != nil {
+		if err := s.readFull(hdr[:], oob[:]); err != nil {
 			return
 		}
 		obj := binary.LittleEndian.Uint32(hdr[0:4])
@@ -128,7 +186,7 @@ func (s *wireServer) serve() {
 			buf = make([]byte, size-8)
 		}
 		body := buf[:size-8]
-		if _, err := io.ReadFull(s.conn, body); err != nil {
+		if err := s.readFull(body, oob[:]); err != nil {
 			return
 		}
 		s.handle(obj, op, body)

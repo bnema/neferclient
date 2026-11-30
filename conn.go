@@ -345,6 +345,12 @@ func (c *Conn) Dispatch(h Handler) error {
 		c.seatErr = nil
 		h.Error(err)
 	}
+	if c.seat != nil {
+		c.seat.clip.flushReads()
+		if c.closed {
+			return ErrClosed
+		}
+	}
 	var ev event
 	for range ringSize {
 		if !c.q.pop(&ev) {

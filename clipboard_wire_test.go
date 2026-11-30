@@ -35,6 +35,7 @@ func clipSetup(t *testing.T) (*neferclient.Conn, *wireServer, *dataPeer, *neferc
 	c, srv, sp, s := seatSetupGlobals(t, globals)
 	p := &dataPeer{seatPeer: sp}
 	srv.mu.Lock()
+	srv.keepFDs = true
 	prev := srv.hook
 	mgr := srv.bound[dataGlobal].id
 	srv.hook = func(obj uint32, op uint16, body []byte) {

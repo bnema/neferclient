@@ -71,6 +71,7 @@ const (
 	// Data source events carry the source generation in version.
 	evSourceSend      // fd = owned descriptor to write the text to
 	evSourceCancelled //
+	evClipCancel      // id = tag of the clipboard read whose context is done
 )
 
 // evPtrAxis flags: the low byte is AxisSource, then the per-axis stops.
