@@ -292,7 +292,7 @@ func (c *Conn) seatRepeat(h Handler) {
 		h.Error(err)
 	}
 	if !c.closed {
-		if err := c.armFD(s.kb.tfd, unix.EPOLL_CTL_MOD); err != nil {
+		if err := c.armFD(s.kb.tfd, unix.EPOLL_CTL_MOD, unix.EPOLLIN); err != nil {
 			h.Error(err)
 		}
 	}
@@ -482,7 +482,7 @@ func (s *Seat) newKeyboard() error {
 		if err != nil {
 			return fmt.Errorf("neferclient: keyboard: %w", err)
 		}
-		if err = c.armFD(kb.tfd, unix.EPOLL_CTL_ADD); err != nil {
+		if err = c.armFD(kb.tfd, unix.EPOLL_CTL_ADD, unix.EPOLLIN); err != nil {
 			kb.close()
 			return err // armFD wraps it
 		}
