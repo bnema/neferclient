@@ -175,7 +175,8 @@ func (c *Conn) Seat() *Seat {
 	return c.seat
 }
 
-// ensureSeat binds wl_seat and the optional cursor-shape manager once. A
+// ensureSeat binds wl_seat, the optional cursor-shape manager and the optional
+// data device manager (creating the data device) once. A
 // failure is reported by the next Dispatch through Handler.Error.
 func (c *Conn) ensureSeat() {
 	if c.seat != nil || c.closed {

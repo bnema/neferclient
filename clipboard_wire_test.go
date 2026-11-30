@@ -75,10 +75,56 @@ func (p *dataPeer) waitDestroyed(t *testing.T, ids ...uint32) {
 }
 
 func TestClipboardDeviceAbsentGlobal(t *testing.T) {
-	c, _, _, _ := seatSetup(t)
+	c, _, _, _ := connectSeatOnly(t, seatGlobals)
 	ok, _, _, _, _, _ := c.Seat().ClipboardState()
 	require.False(t, ok)
-	require.NoError(t, c.Dispatch(neferclient.NopHandler{}))
+	require.NoError(t, c.SeatErr())
+}
+
+// TestClipboardDeviceWithoutCursorShape checks that the data device does not
+// depend on the cursor-shape global.
+func TestClipboardDeviceWithoutCursorShape(t *testing.T) {
+	var globals []wireGlobal
+	for _, g := range seatGlobals {
+		if g.iface != "wp_cursor_shape_manager_v1" {
+			globals = append(globals, g)
+		}
+	}
+	globals = append(globals, wireGlobal{dataGlobal, "wl_data_device_manager", 3})
+	c, _, _, _ := connectSeatOnly(t, globals)
+	ok, _, _, _, _, _ := c.Seat().ClipboardState()
+	require.True(t, ok)
+	require.NoError(t, c.SeatErr())
+}
+
+// connectSeatOnly connects and binds the seat without dispatching, so a bind
+// failure is still pending in SeatErr.
+func connectSeatOnly(t *testing.T, globals []wireGlobal) (*neferclient.Conn, *wireServer, *neferclient.Surface, error) {
+	t.Helper()
+	c, srv := connectWire(t, globals, surfaceOutputs)
+	s, err := c.NewToplevel("clip", 64, 48)
+	require.NoError(t, err)
+	require.NotNil(t, c.Seat())
+	return c, srv, s, err
+}
+
+func TestClipboardSeatRemovedReleasesDevice(t *testing.T) {
+	c, srv, p, _ := clipSetup(t)
+	seat := c.Seat()
+	p.offer(0xff000004, "text/plain")
+	p.selection(0xff000004)
+	require.NoError(t, c.Roundtrip())
+	dispatchUntil(t, c, neferclient.NopHandler{}, func() bool {
+		_, sel, _, _, _, _ := seat.ClipboardState()
+		return sel == 0xff000004
+	})
+	srv.remove(seatGlobal)
+	require.NoError(t, c.Roundtrip())
+	dispatchUntil(t, c, neferclient.NopHandler{}, func() bool {
+		ok, _, _, _, _, _ := seat.ClipboardState()
+		return !ok
+	})
+	p.waitDestroyed(t, 0xff000004)
 }
 
 func TestClipboardSelectionReplaced(t *testing.T) {

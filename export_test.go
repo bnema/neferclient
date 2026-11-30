@@ -56,3 +56,6 @@ func (s *Seat) ClipboardState() (device bool, sel, mimes, dnd uint32, fresh int,
 	}
 	return cs.device != nil, sel, cs.sel.mimes, dnd, len(cs.fresh), s.inputSerial
 }
+
+// SeatErr returns the pending seat bind failure.
+func (c *Conn) SeatErr() error { return c.seatErr }

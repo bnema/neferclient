@@ -51,12 +51,12 @@ const (
 	evPtrEnter    // global = surface, serial, a, b = fixed x, y
 	evPtrLeave    // global = surface
 	evPtrMotion   // id = time, a, b = fixed x, y
-	evPtrButton   // id = time, flags = button, a = state
+	evPtrButton   // id = time, serial, flags = button, a = state
 	evPtrAxis     // id = time, a, b = fixed dx, dy, dev = value120 x | y<<32, flags = source+1 | axStop*
 	evKbKeymap    // fd = owned descriptor, flags = size, a = format
 	evKbEnter     // global = surface, serial
 	evKbLeave     // global = surface
-	evKbKey       // flags = evdev code, a = state
+	evKbKey       // serial, flags = evdev code, a = state
 	evKbModifiers // flags = depressed, dev = latched | locked<<32, a = group
 	evKbRepeat    // a = rate, b = delay
 
