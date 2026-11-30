@@ -59,6 +59,14 @@ const (
 	evKbKey       // flags = evdev code, a = state
 	evKbModifiers // flags = depressed, dev = latched | locked<<32, a = group
 	evKbRepeat    // a = rate, b = delay
+
+	// Data device events carry the wl_data_device generation in version. id
+	// is a wl_data_offer object id, 0 for none.
+	evDataOffer     // id: a new offer waits in Seat.clip.in
+	evDataMime      // id, flags = mimeText* bit of one offered type
+	evDataSelection // id (0: the selection was cleared)
+	evDndEnter      // id
+	evDndEnd        // leave or drop
 )
 
 // evPtrAxis flags: the low byte is AxisSource, then the per-axis stops.

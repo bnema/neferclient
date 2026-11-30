@@ -128,6 +128,12 @@ func seatSetupVersion(t *testing.T, v uint32) (*neferclient.Conn, *wireServer, *
 			globals[i].version = v
 		}
 	}
+	return seatSetupGlobals(t, globals)
+}
+
+// seatSetupGlobals is seatSetup with the given globals.
+func seatSetupGlobals(t *testing.T, globals []wireGlobal) (*neferclient.Conn, *wireServer, *seatPeer, *neferclient.Surface) {
+	t.Helper()
 	c, srv := connectWire(t, globals, surfaceOutputs)
 	peer := newSeatPeer(t, srv)
 	s, err := c.NewToplevel("seat", 64, 48)
