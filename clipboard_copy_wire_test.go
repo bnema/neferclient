@@ -115,10 +115,11 @@ func TestClipboardLargeTransfer(t *testing.T) {
 	c, p, src := copySetup(t, text)
 	r := p.send(src)
 	require.NoError(t, c.Roundtrip())
+	h := neferclientmocks.NewMockHandler(t)
+	dispatchUntil(t, c, h, func() bool { return c.Seat().ClipboardTransfers() == 1 }) // pipe full: parked on EPOLLOUT
 
 	got := make(chan []byte, 1)
 	go func() { b, _ := io.ReadAll(r); got <- b }()
-	h := neferclientmocks.NewMockHandler(t)
 	dispatchUntil(t, c, h, func() bool { return c.Seat().ClipboardTransfers() == 0 })
 	select {
 	case b := <-got:
@@ -190,4 +191,34 @@ func TestClipboardTransfersBounded(t *testing.T) {
 	b, err := io.ReadAll(first) // the oldest was closed for the ninth
 	require.NoError(t, err)
 	require.Less(t, len(b), len(text))
+}
+
+func TestClipboardStaleSendClosed(t *testing.T) {
+	c, p, src := copySetup(t, []byte("old"))
+	r := p.send(src)
+	require.NoError(t, c.Roundtrip()) // queued, not dispatched
+	require.NoError(t, c.Seat().SetClipboardText([]byte("new")))
+	h := neferclientmocks.NewMockHandler(t)
+	require.NoError(t, c.Dispatch(h))
+	require.Zero(t, c.Seat().ClipboardTransfers())
+	b, err := io.ReadAll(r)
+	require.NoError(t, err)
+	require.Empty(t, b)
+}
+
+func TestClipboardSeatRemovedClosesTransfers(t *testing.T) {
+	text := bytes.Repeat([]byte("x"), 1<<20)
+	c, p, src := copySetup(t, text)
+	r := p.send(src)
+	require.NoError(t, c.Roundtrip())
+	h := neferclientmocks.NewMockHandler(t)
+	dispatchUntil(t, c, h, func() bool { return c.Seat().ClipboardTransfers() == 1 })
+	p.srv.remove(seatGlobal)
+	require.NoError(t, c.Roundtrip())
+	dispatchUntil(t, c, neferclient.NopHandler{}, func() bool { return c.Seat().ClipboardTransfers() == 0 })
+	b, err := io.ReadAll(r)
+	require.NoError(t, err)
+	require.Less(t, len(b), len(text))
+	require.NoError(t, c.Roundtrip())
+	require.Len(t, p.requests(src, 1), 1, "source destroyed")
 }

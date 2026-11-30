@@ -107,7 +107,7 @@ var ErrNoClipboard = errors.New("neferclient: clipboard unavailable")
 
 // SetClipboardText copies text (the caller may reuse its slice) and offers it
 // as the clipboard selection with the MIME types text/plain;charset=utf-8,
-// text/plain and UTF8_STRING. It uses the serial of the latest key press or
+// text/plain, UTF8_STRING, TEXT and STRING. It uses the serial of the latest key press or
 // pointer button on this connection's surfaces and replaces any previous offer
 // from this connection. It returns ErrNoClipboard, ErrClosed, or an error when
 // no input serial is known yet. It must be called on the owner goroutine.
