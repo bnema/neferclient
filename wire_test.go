@@ -31,6 +31,8 @@ type wireServer struct {
 	bound    map[uint32]boundObject // global name -> bound object
 	outputs  map[uint32]outputSpec
 	hook     func(obj uint32, op uint16, body []byte) // other requests, if set
+	keepFDs  bool                                     // keep received descriptors in fds; else close them
+	fds      []int                                    // descriptors received with requests, in order
 }
 
 type wireGlobal struct {
@@ -114,11 +116,100 @@ func isClosed(err error) bool {
 		errors.Is(err, unix.EPIPE) || errors.Is(err, unix.ECONNRESET)
 }
 
+// readFull fills b, keeping the descriptors that come along.
+// Without keepFDs it passes no control buffer, so the kernel discards the
+// descriptors and they never show up in this process's fd table.
+func (s *wireServer) readFull(b, oob []byte) error {
+	s.mu.Lock()
+	if !s.keepFDs {
+		oob = nil
+	}
+	s.mu.Unlock()
+	for n := 0; n < len(b); {
+		m, oobn, _, _, err := s.conn.ReadMsgUnix(b[n:], oob)
+		if oobn > 0 {
+			msgs, perr := unix.ParseSocketControlMessage(oob[:oobn])
+			if perr == nil {
+				for _, msg := range msgs {
+					fds, ferr := unix.ParseUnixRights(&msg)
+					if ferr != nil {
+						continue
+					}
+					s.mu.Lock()
+					if s.keepFDs {
+						s.fds = append(s.fds, fds...)
+						fds = nil
+					}
+					s.mu.Unlock()
+					for _, fd := range fds {
+						_ = unix.Close(fd)
+					}
+				}
+			}
+		}
+		if err != nil {
+			return err
+		}
+		if m == 0 {
+			return io.EOF
+		}
+		n += m
+	}
+	return nil
+}
+
+// eventually polls cond until it holds and fails the test after 5 seconds.
+// Polling is needed because the wire server and the client's reader and epoll
+// loops are real goroutines that expose no event to wait on.
+func eventually(t testing.TB, cond func() bool, what string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting: %s", what)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// keepRequestFDs makes the server keep the descriptors of requests for
+// takeFD; the ones never taken are closed when the test ends.
+func (s *wireServer) keepRequestFDs(t testing.TB) {
+	s.mu.Lock()
+	s.keepFDs = true
+	s.mu.Unlock()
+	t.Cleanup(func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		for _, fd := range s.fds {
+			_ = unix.Close(fd)
+		}
+		s.fds = nil
+	})
+}
+
+// takeFD returns the oldest received descriptor, waiting for it.
+func (s *wireServer) takeFD() int {
+	s.t.Helper()
+	fd := -1
+	eventually(s.t, func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if len(s.fds) == 0 {
+			return false
+		}
+		fd, s.fds = s.fds[0], s.fds[1:]
+		return true
+	}, "a request descriptor")
+	return fd
+}
+
 func (s *wireServer) serve() {
 	var hdr [8]byte
+	var oob [64]byte
 	var buf []byte // reused: the peer must not allocate while draining
 	for {
-		if _, err := io.ReadFull(s.conn, hdr[:]); err != nil {
+		if err := s.readFull(hdr[:], oob[:]); err != nil {
 			return
 		}
 		obj := binary.LittleEndian.Uint32(hdr[0:4])
@@ -128,7 +219,7 @@ func (s *wireServer) serve() {
 			buf = make([]byte, size-8)
 		}
 		body := buf[:size-8]
-		if _, err := io.ReadFull(s.conn, body); err != nil {
+		if err := s.readFull(body, oob[:]); err != nil {
 			return
 		}
 		s.handle(obj, op, body)

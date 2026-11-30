@@ -20,7 +20,7 @@ const (
 	evOutputScale                       // a = factor, global
 	evOutputMode                        // flags, a = width, b = height, global
 	evOutputDone                        // global
-	evFDReady                           // fd (epoll data)
+	evFDReady                           // fd, id = tag (epoll data)
 
 	// Surface events. id is the wl_surface object id (SurfaceID).
 	evPing               // serial (xdg_wm_base)
@@ -51,14 +51,27 @@ const (
 	evPtrEnter    // global = surface, serial, a, b = fixed x, y
 	evPtrLeave    // global = surface
 	evPtrMotion   // id = time, a, b = fixed x, y
-	evPtrButton   // id = time, flags = button, a = state
+	evPtrButton   // id = time, serial, flags = button, a = state
 	evPtrAxis     // id = time, a, b = fixed dx, dy, dev = value120 x | y<<32, flags = source+1 | axStop*
 	evKbKeymap    // fd = owned descriptor, flags = size, a = format
 	evKbEnter     // global = surface, serial
 	evKbLeave     // global = surface
-	evKbKey       // flags = evdev code, a = state
+	evKbKey       // serial, flags = evdev code, a = state
 	evKbModifiers // flags = depressed, dev = latched | locked<<32, a = group
 	evKbRepeat    // a = rate, b = delay
+
+	// Data device events carry the wl_data_device generation in version. id
+	// is a wl_data_offer object id, 0 for none.
+	evDataOffer     // id: a new offer waits in Seat.clip.in
+	evDataMime      // id, flags = textMimes bit of one offered type
+	evDataSelection // id (0: the selection was cleared)
+	evDndEnter      // id
+	evDndEnd        // leave or drop
+
+	// Data source events carry the source generation in version.
+	evSourceSend      // fd = owned descriptor to write the text to
+	evSourceCancelled //
+	evClipCancel      // id = tag of the clipboard read whose context is done
 )
 
 // evPtrAxis flags: the low byte is AxisSource, then the per-axis stops.
@@ -87,7 +100,9 @@ type event struct {
 
 // hasFD reports whether the event owns a received descriptor that must be
 // closed if the event is dropped.
-func (e *event) hasFD() bool { return (e.kind == evFeedbackTable || e.kind == evKbKeymap) && e.fd >= 0 }
+func (e *event) hasFD() bool {
+	return (e.kind == evFeedbackTable || e.kind == evKbKeymap || e.kind == evSourceSend) && e.fd >= 0
+}
 
 func (e *event) closeFD() {
 	if e.hasFD() {
@@ -106,8 +121,9 @@ func (e *event) setName(s string) {
 
 func (e *event) nameBytes() []byte { return e.name[:e.nameLen] }
 
-// queue is the bounded hand-off between producers (the reader goroutine and
-// the epoll goroutine) and the owner goroutine, plus the reader pause gate.
+// queue is the bounded hand-off between producers (the reader goroutine, the
+// epoll goroutine and clipboard read-cancel callbacks, which post fd-less
+// events only) and the owner goroutine, plus the reader pause gate.
 //
 // A producer facing a full ring waits on cond; Dispatch releases it as it
 // drains. A pause request also releases it: while pausing, producers park
@@ -326,7 +342,8 @@ func (q *queue) hasLocked(gen uint32) bool {
 }
 
 // closeFDs closes the descriptors owned by events nobody will drain. Only
-// valid once both producers have stopped.
+// valid once the reader and epoll goroutines have stopped; read-cancel
+// callbacks post no descriptors, and post drops events after stop.
 func (q *queue) closeFDs() {
 	q.mu.Lock()
 	for i := range q.n {

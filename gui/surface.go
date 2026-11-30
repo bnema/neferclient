@@ -16,7 +16,8 @@ const pendingRetry = 2 * time.Millisecond
 // Config sets up a [Surface].
 type Config struct {
 	// Renderer holds Styles, Transparent, Clipboard and IME. MainDevice and
-	// Formats come from the surface's dmabuf feedback.
+	// Formats come from the surface's dmabuf feedback. [NewClipboard] gives
+	// the seat's clipboard.
 	Renderer nefergui.RendererConfig
 	// InputRegion forwards Output.InputRects to the surface when they change.
 	InputRegion bool

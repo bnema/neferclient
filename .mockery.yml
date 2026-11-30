@@ -34,6 +34,7 @@ packages:
       wlSurface:
       fdWatcher:
       cursorSetter:
+      clipboardSeat:
       renderer:
       Hosted:
         config:

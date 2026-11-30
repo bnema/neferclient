@@ -162,6 +162,9 @@ type Seat struct {
 	shapeDev    *cursorshape.WpCursorShapeDevice
 	enterSerial uint32 // latest pointer enter serial, 0 while outside
 	shape       CursorShape
+
+	inputSerial uint32 // latest key or button press on our surfaces, 0 before any
+	clip        clipState
 }
 
 // Seat returns the connection's seat (nil after Close), binding wl_seat on first use. The seat
@@ -172,7 +175,8 @@ func (c *Conn) Seat() *Seat {
 	return c.seat
 }
 
-// ensureSeat binds wl_seat and the optional cursor-shape manager once. A
+// ensureSeat binds wl_seat, the optional cursor-shape manager and the optional
+// data device manager (creating the data device) once. A
 // failure is reported by the next Dispatch through Handler.Error.
 func (c *Conn) ensureSeat() {
 	if c.seat != nil || c.closed {
@@ -199,13 +203,15 @@ func (c *Conn) ensureSeat() {
 	}
 	s.proxy, s.name, s.ver = proxy, g.Name, v
 	m, mv, err := c.Bind(cursorshape.WpCursorShapeManagerInterface, 2, cursorshape.NewWpCursorShapeManager)
-	if err != nil {
-		if !errors.Is(err, ErrGlobalNotFound) {
-			c.seatErr = fmt.Errorf("neferclient: bind cursor shape manager: %w", err)
-		}
-		return
+	switch {
+	case err == nil:
+		s.shapes, s.shapesVer = m, mv
+	case !errors.Is(err, ErrGlobalNotFound):
+		c.seatErr = fmt.Errorf("neferclient: bind cursor shape manager: %w", err)
 	}
-	s.shapes, s.shapesVer = m, mv
+	if err := s.bindDataDevice(); err != nil && c.seatErr == nil {
+		c.seatErr = err
+	}
 }
 
 // SetSecret installs b to receive typed text, or removes it with nil. While
@@ -292,7 +298,7 @@ func (c *Conn) seatRepeat(h Handler) {
 		h.Error(err)
 	}
 	if !c.closed {
-		if err := c.armFD(s.kb.tfd, unix.EPOLL_CTL_MOD); err != nil {
+		if err := c.armFD(s.kb.tfd, unix.EPOLL_CTL_MOD, unix.EPOLLIN); err != nil {
 			h.Error(err)
 		}
 	}
@@ -335,6 +341,7 @@ func (c *Conn) seatGlobalRemoved(global uint32, h Handler) {
 func (s *Seat) release(h Handler) {
 	s.dropPointer(h)
 	s.dropKeyboard(h)
+	s.releaseData()
 	if s.ver >= 5 {
 		_ = s.proxy.Release()
 	} else {
@@ -482,7 +489,7 @@ func (s *Seat) newKeyboard() error {
 		if err != nil {
 			return fmt.Errorf("neferclient: keyboard: %w", err)
 		}
-		if err = c.armFD(kb.tfd, unix.EPOLL_CTL_ADD); err != nil {
+		if err = c.armFD(kb.tfd, unix.EPOLL_CTL_ADD, unix.EPOLLIN); err != nil {
 			kb.close()
 			return err // armFD wraps it
 		}
@@ -541,6 +548,12 @@ func (c *Conn) applySeat(ev *event, h Handler) {
 		if s.pointer != nil && ev.version == s.ptrGen {
 			s.applyPointer(ev, h)
 		}
+	case evDataOffer, evDataMime, evDataSelection, evDndEnter, evDndEnd:
+		s.applyData(ev)
+	case evSourceSend, evSourceCancelled:
+		s.applySource(ev, h)
+	case evClipCancel:
+		s.clip.cancelRead(ev.id)
 	default:
 		if s.keyboard != nil && ev.version == s.kbGen {
 			s.applyKeyboard(ev, h)
@@ -609,6 +622,9 @@ func (s *Seat) applyPointer(ev *event, h Handler) {
 			pe.Kind = PointerMotion
 		case evPtrButton:
 			pe.Kind, pe.Button, pe.Pressed, pe.Serial = PointerButton, ev.flags, ev.a == 1, ev.serial
+			if pe.Pressed {
+				s.inputSerial = ev.serial
+			}
 		case evPtrAxis:
 			pe.Kind, pe.DX, pe.DY = PointerAxis, fixed(ev.a), fixed(ev.b)
 			pe.Value120X, pe.Value120Y = int32(uint32(ev.dev)), int32(uint32(ev.dev>>32))
@@ -666,6 +682,9 @@ func (s *Seat) applyKeyboard(ev *event, h Handler) {
 		ke := &s.kev
 		*ke = KeyEvent{Surface: s.kbSurf}
 		if ev.a == 1 {
+			if s.kbSurf != 0 {
+				s.inputSerial = ev.serial
+			}
 			ok, err := kb.press(ev.flags, ke)
 			switch {
 			case err != nil:
@@ -690,6 +709,11 @@ func (s *Seat) applyKeyboard(ev *event, h Handler) {
 }
 
 func (c *Conn) closeSeat() {
+	if s := c.seat; s != nil {
+		s.clip.epfd = -1 // already closed: the transfers just close
+		s.clip.closeTransfers()
+		s.clip.closeReads()
+	}
 	if s := c.seat; s != nil && s.kb != nil {
 		s.kb.close()
 		s.kb = nil

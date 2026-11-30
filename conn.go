@@ -277,7 +277,7 @@ func (c *Conn) epollLoop() {
 			if evs[i].Fd == int32(c.efd) {
 				return
 			}
-			e := event{kind: evFDReady, fd: evs[i].Fd}
+			e := event{kind: evFDReady, fd: evs[i].Fd, id: uint32(evs[i].Pad)}
 			c.q.post(&e)
 		}
 	}
@@ -345,6 +345,12 @@ func (c *Conn) Dispatch(h Handler) error {
 		c.seatErr = nil
 		h.Error(err)
 	}
+	if c.seat != nil {
+		c.seat.clip.flushReads()
+		if c.closed {
+			return ErrClosed
+		}
+	}
 	var ev event
 	for range ringSize {
 		if !c.q.pop(&ev) {
@@ -389,6 +395,10 @@ func (c *Conn) apply(ev *event, h Handler) {
 			c.commitOutput(o, h)
 		}
 	case evFDReady:
+		if ev.id != 0 { // tagged: a clipboard transfer or read pipe, never a watched fd
+			c.clipReady(ev, h)
+			return
+		}
 		if c.seatTimer(ev.fd) {
 			c.seatRepeat(h)
 			return
@@ -402,7 +412,7 @@ func (c *Conn) apply(ev *event, h Handler) {
 			return // the handler closed the connection
 		}
 		if _, ok := c.watched[ev.fd]; ok { // the handler may have unwatched it
-			if err := c.armFD(int(ev.fd), unix.EPOLL_CTL_MOD); err != nil {
+			if err := c.armFD(int(ev.fd), unix.EPOLL_CTL_MOD, unix.EPOLLIN); err != nil {
 				h.Error(err)
 			}
 		}
@@ -552,7 +562,7 @@ func (c *Conn) WatchFD(fd int, id uint64) error {
 	if _, ok := c.watched[int32(fd)]; ok {
 		return fmt.Errorf("neferclient: fd %d already watched", fd)
 	}
-	if err := c.armFD(fd, unix.EPOLL_CTL_ADD); err != nil {
+	if err := c.armFD(fd, unix.EPOLL_CTL_ADD, unix.EPOLLIN); err != nil {
 		return err
 	}
 	c.watched[int32(fd)] = id
@@ -574,8 +584,14 @@ func (c *Conn) UnwatchFD(fd int) error {
 	return nil
 }
 
-func (c *Conn) armFD(fd, op int) error {
-	ev := unix.EpollEvent{Events: unix.EPOLLIN | unix.EPOLLONESHOT, Fd: int32(fd)}
+// armFD (re)arms fd for the given epoll events; EPOLLONESHOT is always added.
+func (c *Conn) armFD(fd, op int, events uint32) error { return c.armFDTag(fd, op, events, 0) }
+
+// armFDTag is armFD with a tag in the upper half of the epoll data. The
+// readiness event carries it in id; untagged fds (tag 0) are the seat timer
+// and watched fds.
+func (c *Conn) armFDTag(fd, op int, events, tag uint32) error {
+	ev := unix.EpollEvent{Events: events | unix.EPOLLONESHOT, Fd: int32(fd), Pad: int32(tag)}
 	if err := unix.EpollCtl(c.epfd, op, fd, &ev); err != nil {
 		return fmt.Errorf("neferclient: watch fd %d: %w", fd, err)
 	}
