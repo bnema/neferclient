@@ -87,30 +87,32 @@ func (s *Seat) ReadClipboardText(ctx context.Context, limit int, deliver func([]
 
 // openReceive asks the selection offer to write mime into a new pipe and
 // returns the read end, non-blocking and armed in epoll with tag. On error
-// every descriptor is closed.
+// every descriptor is closed; errors carry the failed step, not the package
+// prefix, which ReadClipboardText adds.
 func (c *Conn) openReceive(mime string, tag uint32) (int, error) {
 	cs := &c.seat.clip
 	// Only our end is non-blocking: the flag travels with the descriptor,
 	// and a source app doing blocking writes must not see EAGAIN.
 	var p [2]int
 	if err := unix.Pipe2(p[:], unix.O_CLOEXEC); err != nil {
-		return -1, err
+		return -1, fmt.Errorf("pipe: %w", err)
 	}
 	if err := unix.SetNonblock(p[0], true); err != nil {
 		_ = unix.Close(p[0])
 		_ = unix.Close(p[1])
-		return -1, err
+		return -1, fmt.Errorf("set non-blocking: %w", err)
 	}
 	// wlturbo sends the request with sendmsg at once and closes the
 	// descriptors itself once it is sent; on error they stay ours.
 	if err := cs.sel.proxy.Receive(mime, p[1]); err != nil {
 		_ = unix.Close(p[0])
 		_ = unix.Close(p[1])
-		return -1, err
+		return -1, fmt.Errorf("receive: %w", err)
 	}
-	if err := c.armFDTag(p[0], unix.EPOLL_CTL_ADD, unix.EPOLLIN, tag); err != nil {
+	ev := unix.EpollEvent{Events: unix.EPOLLIN | unix.EPOLLONESHOT, Fd: int32(p[0]), Pad: int32(tag)}
+	if err := unix.EpollCtl(c.epfd, unix.EPOLL_CTL_ADD, p[0], &ev); err != nil {
 		_ = unix.Close(p[0])
-		return -1, err
+		return -1, fmt.Errorf("watch fd %d: %w", p[0], err)
 	}
 	return p[0], nil
 }
