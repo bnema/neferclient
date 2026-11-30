@@ -47,8 +47,7 @@ func (p *dataPeer) press(c *neferclient.Conn, surf, serial uint32) {
 	p.srv.write(frame(kb, 3, appendU32(appendU32(b, 30), 1)))
 	require.NoError(p.t, c.Roundtrip())
 	dispatchUntil(p.t, c, neferclient.NopHandler{}, func() bool {
-		_, _, _, _, _, v := c.Seat().ClipboardState()
-		return v == serial
+		return c.Seat().ClipboardState().Serial == serial
 	})
 }
 

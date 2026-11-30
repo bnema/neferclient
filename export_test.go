@@ -43,18 +43,27 @@ func (s *Surface) PendingFrame() bool { return !s.frameReady }
 // SetSeatErr stands in for a failed wl_seat bind.
 func (c *Conn) SetSeatErr(err error) { c.seatErr = err }
 
-// ClipboardState reports the data device state: whether a device exists, the
-// selection offer id and its text MIME bits, the drag offer id, the number of
-// offers not yet placed, and the latest input serial.
-func (s *Seat) ClipboardState() (device bool, sel, mimes, dnd uint32, fresh int, serial uint32) {
+// ClipboardState is a snapshot of the seat's data device state.
+type ClipboardState struct {
+	Device bool   // a wl_data_device exists
+	Sel    uint32 // selection offer id, 0 for none
+	Mimes  uint32 // text MIME bits of the selection
+	Dnd    uint32 // drag offer id, 0 for none
+	Fresh  int    // offers announced but not placed yet
+	Serial uint32 // latest input serial
+}
+
+// ClipboardState returns the data device state.
+func (s *Seat) ClipboardState() ClipboardState {
 	cs := &s.clip
+	st := ClipboardState{Device: cs.device != nil, Mimes: cs.sel.mimes, Fresh: len(cs.fresh), Serial: s.inputSerial}
 	if cs.sel.proxy != nil {
-		sel = cs.sel.proxy.ID()
+		st.Sel = cs.sel.proxy.ID()
 	}
 	if cs.dnd.proxy != nil {
-		dnd = cs.dnd.proxy.ID()
+		st.Dnd = cs.dnd.proxy.ID()
 	}
-	return cs.device != nil, sel, cs.sel.mimes, dnd, len(cs.fresh), s.inputSerial
+	return st
 }
 
 // SeatErr returns the pending seat bind failure.

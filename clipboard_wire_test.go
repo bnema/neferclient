@@ -1,10 +1,11 @@
 package neferclient_test
 
 import (
+	"context"
+	"fmt"
 	"slices"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -31,11 +32,17 @@ type wireReq struct {
 
 func clipSetup(t *testing.T) (*neferclient.Conn, *wireServer, *dataPeer, *neferclient.Surface) {
 	t.Helper()
-	globals := append(append([]wireGlobal{}, seatGlobals...), wireGlobal{dataGlobal, "wl_data_device_manager", 3})
+	return clipSetupVersion(t, 3)
+}
+
+// clipSetupVersion is clipSetup with wl_data_device_manager at version v.
+func clipSetupVersion(t *testing.T, v uint32) (*neferclient.Conn, *wireServer, *dataPeer, *neferclient.Surface) {
+	t.Helper()
+	globals := append(append([]wireGlobal{}, seatGlobals...), wireGlobal{dataGlobal, "wl_data_device_manager", v})
 	c, srv, sp, s := seatSetupGlobals(t, globals)
 	p := &dataPeer{seatPeer: sp}
+	srv.keepRequestFDs(t)
 	srv.mu.Lock()
-	srv.keepFDs = true
 	prev := srv.hook
 	mgr := srv.bound[dataGlobal].id
 	srv.hook = func(obj uint32, op uint16, body []byte) {
@@ -49,8 +56,7 @@ func clipSetup(t *testing.T) (*neferclient.Conn, *wireServer, *dataPeer, *neferc
 	}
 	srv.mu.Unlock()
 	require.NotZero(t, mgr)
-	ok, _, _, _, _, _ := c.Seat().ClipboardState()
-	require.True(t, ok)
+	require.True(t, c.Seat().ClipboardState().Device)
 	// get_data_device follows the manager bind, before this hook existed: the
 	// device takes the next client id. The tests below fail if it does not.
 	p.device = mgr + 1
@@ -66,55 +72,65 @@ func (p *dataPeer) offer(id uint32, mimes ...string) {
 
 func (p *dataPeer) selection(id uint32) { p.srv.write(frame(p.device, 5, appendU32(nil, id))) }
 
+func (p *dataPeer) enter(surf, id uint32) {
+	b := appendU32(appendU32(nil, 9), surf)
+	b = appendU32(appendU32(b, fixed(1)), fixed(2))
+	p.srv.write(frame(p.device, 1, appendU32(b, id)))
+}
+
 func (p *dataPeer) waitDestroyed(t *testing.T, ids ...uint32) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for {
+	var got []uint32
+	eventually(t, func() bool {
 		p.mu.Lock()
-		got := slices.Clone(p.destroyed)
+		got = slices.Clone(p.destroyed)
 		p.mu.Unlock()
-		if slices.Equal(got, ids) {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("destroyed offers %v, want %v", got, ids)
-		}
-		time.Sleep(time.Millisecond)
-	}
+		return slices.Equal(got, ids)
+	}, fmt.Sprintf("destroyed offers %v", ids))
 }
 
-func TestClipboardDeviceAbsentGlobal(t *testing.T) {
-	c, _, _, _ := connectSeatOnly(t, seatGlobals)
-	ok, _, _, _, _, _ := c.Seat().ClipboardState()
-	require.False(t, ok)
-	require.NoError(t, c.SeatErr())
+// settle makes the client handle everything the peer sent so far.
+func settle(t *testing.T, c *neferclient.Conn) {
+	t.Helper()
+	require.NoError(t, c.Roundtrip())
+	require.NoError(t, c.Dispatch(neferclient.NopHandler{}))
 }
 
-// TestClipboardDeviceWithoutCursorShape checks that the data device does not
-// depend on the cursor-shape global.
-func TestClipboardDeviceWithoutCursorShape(t *testing.T) {
-	var globals []wireGlobal
+// TestClipboardDeviceBind checks when the data device is created: only with
+// the global, and independently of the cursor-shape global.
+func TestClipboardDeviceBind(t *testing.T) {
+	var noShape []wireGlobal
 	for _, g := range seatGlobals {
 		if g.iface != "wp_cursor_shape_manager_v1" {
-			globals = append(globals, g)
+			noShape = append(noShape, g)
 		}
 	}
-	globals = append(globals, wireGlobal{dataGlobal, "wl_data_device_manager", 3})
-	c, _, _, _ := connectSeatOnly(t, globals)
-	ok, _, _, _, _, _ := c.Seat().ClipboardState()
-	require.True(t, ok)
-	require.NoError(t, c.SeatErr())
+	tests := []struct {
+		name    string
+		globals []wireGlobal
+		device  bool
+	}{
+		{"absent global", seatGlobals, false},
+		{"without cursor shape", append(noShape, wireGlobal{dataGlobal, "wl_data_device_manager", 3}), true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := connectSeatOnly(t, tt.globals)
+			require.Equal(t, tt.device, c.Seat().ClipboardState().Device)
+			require.NoError(t, c.SeatErr())
+		})
+	}
 }
 
 // connectSeatOnly connects and binds the seat without dispatching, so a bind
 // failure is still pending in SeatErr.
-func connectSeatOnly(t *testing.T, globals []wireGlobal) (*neferclient.Conn, *wireServer, *neferclient.Surface, error) {
+func connectSeatOnly(t *testing.T, globals []wireGlobal) *neferclient.Conn {
 	t.Helper()
-	c, srv := connectWire(t, globals, surfaceOutputs)
-	s, err := c.NewToplevel("clip", 64, 48)
+	c, _ := connectWire(t, globals, surfaceOutputs)
+	_, err := c.NewToplevel("clip", 64, 48)
 	require.NoError(t, err)
 	require.NotNil(t, c.Seat())
-	return c, srv, s, err
+	return c
 }
 
 func TestClipboardSeatRemovedReleasesDevice(t *testing.T) {
@@ -123,17 +139,26 @@ func TestClipboardSeatRemovedReleasesDevice(t *testing.T) {
 	p.offer(0xff000004, "text/plain")
 	p.selection(0xff000004)
 	require.NoError(t, c.Roundtrip())
-	dispatchUntil(t, c, neferclient.NopHandler{}, func() bool {
-		_, sel, _, _, _, _ := seat.ClipboardState()
-		return sel == 0xff000004
-	})
+	dispatchUntil(t, c, neferclient.NopHandler{}, func() bool { return seat.ClipboardState().Sel == 0xff000004 })
 	srv.remove(seatGlobal)
 	require.NoError(t, c.Roundtrip())
-	dispatchUntil(t, c, neferclient.NopHandler{}, func() bool {
-		ok, _, _, _, _, _ := seat.ClipboardState()
-		return !ok
-	})
+	dispatchUntil(t, c, neferclient.NopHandler{}, func() bool { return !seat.ClipboardState().Device })
 	p.waitDestroyed(t, 0xff000004)
+	require.ErrorIs(t, seat.SetClipboardText([]byte("x")), neferclient.ErrNoClipboard)
+	require.ErrorIs(t, seat.ReadClipboardText(context.Background(), 1, func([]byte, error) {}), neferclient.ErrNoClipboard)
+}
+
+// TestClipboardV1DeviceAbandoned checks that a version 1 data device, which
+// has no release request, drops the events that arrive after the seat is
+// gone instead of failing the connection on an unknown object.
+func TestClipboardV1DeviceAbandoned(t *testing.T) {
+	c, srv, p, _ := clipSetupVersion(t, 1)
+	srv.remove(seatGlobal)
+	require.NoError(t, c.Roundtrip())
+	dispatchUntil(t, c, neferclient.NopHandler{}, func() bool { return !c.Seat().ClipboardState().Device })
+	p.selection(0)
+	settle(t, c)
+	require.NoError(t, c.Roundtrip(), "the connection survives a late device event")
 }
 
 func TestClipboardSelectionReplaced(t *testing.T) {
@@ -142,29 +167,20 @@ func TestClipboardSelectionReplaced(t *testing.T) {
 	p.offer(0xff000001, "text/plain", "image/png", "text/plain;charset=utf-8")
 	p.selection(0xff000001)
 	require.NoError(t, c.Roundtrip())
-	dispatchUntil(t, c, neferclient.NopHandler{}, func() bool {
-		_, sel, _, _, _, _ := seat.ClipboardState()
-		return sel == 0xff000001
-	})
-	_, _, mimes, _, fresh, _ := seat.ClipboardState()
-	require.Equal(t, uint32(0b11), mimes)
-	require.Zero(t, fresh)
+	dispatchUntil(t, c, neferclient.NopHandler{}, func() bool { return seat.ClipboardState().Sel == 0xff000001 })
+	st := seat.ClipboardState()
+	require.Equal(t, uint32(0b11), st.Mimes)
+	require.Zero(t, st.Fresh)
 
 	p.offer(0xff000002, "UTF8_STRING")
 	p.selection(0xff000002)
 	require.NoError(t, c.Roundtrip())
-	dispatchUntil(t, c, neferclient.NopHandler{}, func() bool {
-		_, sel, _, _, _, _ := seat.ClipboardState()
-		return sel == 0xff000002
-	})
+	dispatchUntil(t, c, neferclient.NopHandler{}, func() bool { return seat.ClipboardState().Sel == 0xff000002 })
 	p.waitDestroyed(t, 0xff000001)
 
 	p.selection(0) // cleared
 	require.NoError(t, c.Roundtrip())
-	dispatchUntil(t, c, neferclient.NopHandler{}, func() bool {
-		_, sel, _, _, _, _ := seat.ClipboardState()
-		return sel == 0
-	})
+	dispatchUntil(t, c, neferclient.NopHandler{}, func() bool { return seat.ClipboardState().Sel == 0 })
 	p.waitDestroyed(t, 0xff000001, 0xff000002)
 }
 
@@ -172,21 +188,28 @@ func TestClipboardDragOfferDestroyed(t *testing.T) {
 	c, _, p, s := clipSetup(t)
 	seat := c.Seat()
 	p.offer(0xff000003, "text/plain")
-	b := appendU32(appendU32(nil, 9), s.SurfaceObjectID())
-	b = appendU32(appendU32(b, fixed(1)), fixed(2))
-	p.srv.write(frame(p.device, 1, appendU32(b, 0xff000003))) // enter
+	p.enter(s.SurfaceObjectID(), 0xff000003)
 	require.NoError(t, c.Roundtrip())
-	dispatchUntil(t, c, neferclient.NopHandler{}, func() bool {
-		_, _, _, dnd, _, _ := seat.ClipboardState()
-		return dnd == 0xff000003
-	})
+	dispatchUntil(t, c, neferclient.NopHandler{}, func() bool { return seat.ClipboardState().Dnd == 0xff000003 })
 	p.srv.write(frame(p.device, 2, nil)) // leave
 	require.NoError(t, c.Roundtrip())
-	dispatchUntil(t, c, neferclient.NopHandler{}, func() bool {
-		_, _, _, dnd, _, _ := seat.ClipboardState()
-		return dnd == 0
-	})
+	dispatchUntil(t, c, neferclient.NopHandler{}, func() bool { return seat.ClipboardState().Dnd == 0 })
 	p.waitDestroyed(t, 0xff000003)
+}
+
+// TestClipboardDragMimeIgnored checks that a type announced on the drag offer
+// does not reach the selection.
+func TestClipboardDragMimeIgnored(t *testing.T) {
+	c, _, p, s := clipSetup(t)
+	seat := c.Seat()
+	p.selectOffer(c, 0xff000005, "text/plain")
+	p.offer(0xff000006)
+	p.enter(s.SurfaceObjectID(), 0xff000006)
+	require.NoError(t, c.Roundtrip())
+	dispatchUntil(t, c, neferclient.NopHandler{}, func() bool { return seat.ClipboardState().Dnd == 0xff000006 })
+	p.srv.write(frame(0xff000006, 0, appendStr(nil, "text/plain;charset=utf-8")))
+	settle(t, c)
+	require.Equal(t, uint32(1<<1), seat.ClipboardState().Mimes)
 }
 
 func TestClipboardInputSerial(t *testing.T) {
@@ -194,15 +217,23 @@ func TestClipboardInputSerial(t *testing.T) {
 	seat := c.Seat()
 	pointer, keyboard := p.ids()
 	surf := s.SurfaceObjectID()
-	serial := func() uint32 { _, _, _, _, _, v := seat.ClipboardState(); return v }
+	serial := func() uint32 { return seat.ClipboardState().Serial }
+	key := func(serial, state uint32) []byte {
+		b := appendU32(appendU32(nil, serial), 0)
+		return frame(keyboard, 3, appendU32(appendU32(b, 30), state))
+	}
+
+	srv.write(key(50, 1)) // no keyboard focus yet
+	settle(t, c)
+	require.Zero(t, serial(), "a press without focus is not ours")
 
 	p.keyboardEnter(keyboard, surf)
-	key := appendU32(appendU32(nil, 55), 0)
-	srv.write(frame(keyboard, 3, appendU32(appendU32(key, 30), 1))) // press
-	release := appendU32(appendU32(nil, 56), 0)
-	srv.write(frame(keyboard, 3, appendU32(appendU32(release, 30), 0)))
+	srv.write(key(55, 1))
+	srv.write(key(56, 0))
 	require.NoError(t, c.Roundtrip())
 	dispatchUntil(t, c, neferclient.NopHandler{}, func() bool { return serial() == 55 })
+	require.NoError(t, c.Dispatch(neferclient.NopHandler{}))
+	require.Equal(t, uint32(55), serial(), "a release keeps the press serial")
 
 	b := appendU32(appendU32(nil, 60), surf)
 	srv.write(frame(pointer, 0, appendU32(appendU32(b, fixed(1)), fixed(1)))) // enter

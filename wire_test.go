@@ -158,24 +158,50 @@ func (s *wireServer) readFull(b, oob []byte) error {
 	return nil
 }
 
-// takeFD returns the oldest received descriptor, waiting for it.
-func (s *wireServer) takeFD() int {
-	s.t.Helper()
+// eventually polls cond until it holds and fails the test after 5 seconds.
+// Polling is needed because the wire server and the client's reader and epoll
+// loops are real goroutines that expose no event to wait on.
+func eventually(t testing.TB, cond func() bool, what string) {
+	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
-	for {
-		s.mu.Lock()
-		if len(s.fds) > 0 {
-			fd := s.fds[0]
-			s.fds = s.fds[1:]
-			s.mu.Unlock()
-			return fd
-		}
-		s.mu.Unlock()
+	for !cond() {
 		if time.Now().After(deadline) {
-			s.t.Fatal("no descriptor received")
+			t.Fatalf("timed out waiting: %s", what)
 		}
 		time.Sleep(time.Millisecond)
 	}
+}
+
+// keepRequestFDs makes the server keep the descriptors of requests for
+// takeFD; the ones never taken are closed when the test ends.
+func (s *wireServer) keepRequestFDs(t testing.TB) {
+	s.mu.Lock()
+	s.keepFDs = true
+	s.mu.Unlock()
+	t.Cleanup(func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		for _, fd := range s.fds {
+			_ = unix.Close(fd)
+		}
+		s.fds = nil
+	})
+}
+
+// takeFD returns the oldest received descriptor, waiting for it.
+func (s *wireServer) takeFD() int {
+	s.t.Helper()
+	fd := -1
+	eventually(s.t, func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if len(s.fds) == 0 {
+			return false
+		}
+		fd, s.fds = s.fds[0], s.fds[1:]
+		return true
+	}, "a request descriptor")
+	return fd
 }
 
 func (s *wireServer) serve() {
