@@ -41,3 +41,10 @@ packages:
           dir: mocks/gui
           pkgname: guimocks
           filename: hosted_mock.go
+  bnema.dev/neferclient/capture:
+    config:
+      dir: capture
+      pkgname: capture
+      filename: '{{.InterfaceName | snakecase}}_mock_test.go'
+    interfaces:
+      toplevelList:
