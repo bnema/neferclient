@@ -84,14 +84,14 @@ func (h *handler) PopupDone(id neferclient.SurfaceID) {
 
 `Surface.Reposition` moves a mapped popup (`xdg_wm_base` version 3).
 
-### Toplevel capture
-
-The `capture` package lists foreign toplevels and captures one into a reusable shm frame, without overlays drawn over it. The capturing program must be listed in `/etc/neferwl/capture-allow`. See [docs/capture.md](docs/capture.md).
-
 - [`examples/layer`](examples/layer): a layer surface with a counter button.
 - [`examples/lock`](examples/lock): a session lock with a masked password field. It is a demo and authenticates nothing; read its header before running it.
 
 Run them against a compositor with `cd examples && go run ./layer`. `make examples-check` builds, vets and lints them; the headless test needs a NeferWL binary: `cd examples && NEFERCLIENT_HEADLESS=/usr/sbin/neferwl go test -run Headless ./...`.
+
+### Toplevel capture
+
+The `capture` package lists foreign toplevels and captures one into a reusable shm frame, without overlays drawn over it. The capturing program must be listed in `/etc/neferwl/capture-allow`. See [docs/capture.md](docs/capture.md).
 
 ## License
 

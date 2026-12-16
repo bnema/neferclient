@@ -4,6 +4,7 @@ import (
 	"errors"
 	"runtime"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -122,7 +123,11 @@ func TestAllocListerDispatch(t *testing.T) {
 		if _, err := srv.conn.Write(batch); err != nil {
 			t.Fatal(err)
 		}
+		deadline := time.Now().Add(5 * time.Second)
 		for l.Pending() < events {
+			if time.Now().After(deadline) {
+				t.Fatalf("only %d of %d events parked", l.Pending(), events)
+			}
 			runtime.Gosched()
 		}
 		if err := l.Dispatch(); err != nil {

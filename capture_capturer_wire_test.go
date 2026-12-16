@@ -277,9 +277,8 @@ func TestCaptureHappyPath(t *testing.T) {
 			t.Fatalf("pixel byte %d = %d, want %d", i, b, pattern(i))
 		}
 	}
-	eventually(t, func() bool {
-		return e.cs.count(e.cs.srcMgr.id, 0) == 1
-	}, "create_source")
+	// ready was sent after the server handled create_source: no waiting.
+	require.Equal(t, 1, e.cs.count(e.cs.srcMgr.id, 0), "create_source")
 }
 
 func TestCaptureStaleHandleIsGone(t *testing.T) {
@@ -302,7 +301,7 @@ func TestCaptureUnsupportedFormat(t *testing.T) {
 	var f capture.Frame
 	require.ErrorIs(t, e.cp.Capture(context.Background(), e.tl, &f), capture.ErrUnsupported)
 	// The source and session are destroyed on this path too.
-	eventually(t, func() bool { return e.cs.count(e.cs.srcMgr.id, 0) == 1 }, "create_source")
+	requireCleanedUp(t, e, 0)
 }
 
 func TestCapturerMissingGlobals(t *testing.T) {
