@@ -264,8 +264,13 @@ func (cp *Capturer) Capture(ctx context.Context, t Toplevel, dst *Frame) (err er
 		if st.stopped || !st.gotSize {
 			// The compositor stops a session of a toplevel that went away as
 			// well as one it refuses: tell them apart by the toplevel's
-			// liveness.
-			return cp.stoppedErr(t, ErrDenied)
+			// liveness. A stop before any constraints is a refusal; after
+			// constraints, or during the retry, the session was alive.
+			alive := ErrDenied
+			if st.gotSize || attempt > 0 {
+				alive = ErrStopped
+			}
+			return cp.stoppedErr(t, alive)
 		}
 		var format uint32
 		switch {

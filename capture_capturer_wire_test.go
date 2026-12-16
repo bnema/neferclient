@@ -627,3 +627,44 @@ func TestCaptureSecondBatchAfterDone(t *testing.T) {
 	require.NoError(t, e.cp.Capture(capCtx(t), e.tl, &f))
 	require.Len(t, f.Pix, 64)
 }
+
+func TestCaptureSessionStoppedAfterConstraintsIsStopped(t *testing.T) {
+	e := newCapEnv(t, 2, 2, fmtARGB)
+	e.cs.setSession(func(session uint32, _ int) {
+		// buffer_size and shm_format, then the stop before any done
+		e.cs.srv.write(frame(session, 0, appendU32(appendU32(nil, 2), 2)))
+		e.cs.srv.write(frame(session, 1, appendU32(nil, fmtARGB)))
+		e.cs.srv.write(frame(session, 5, nil))
+	})
+	var f capture.Frame
+	err := e.cp.Capture(capCtx(t), e.tl, &f)
+	require.ErrorIs(t, err, capture.ErrStopped)
+	require.NotErrorIs(t, err, capture.ErrGone)
+	requireCleanedUp(t, e, 0)
+}
+
+func TestCaptureSessionStoppedDuringRetryIsStopped(t *testing.T) {
+	e := newCapEnv(t, 2, 2, fmtARGB)
+	var sess uint32
+	e.cs.setSession(func(session uint32, _ int) { sess = session; e.cs.sendConstraints(session) })
+	e.cs.setCapture(func(fr uint32, _ int) {
+		// buffer_constraints failure with a new batch started by a lone
+		// shm_format (no size, no done), then the stop: the retry wait ends
+		// on stopped with no constraints.
+		e.cs.srv.write(frame(sess, 1, appendU32(nil, fmtARGB)))
+		e.cs.srv.write(frame(fr, 4, appendU32(nil, 1)))
+		e.cs.srv.write(frame(sess, 5, nil))
+	})
+	var f capture.Frame
+	require.ErrorIs(t, e.cp.Capture(capCtx(t), e.tl, &f), capture.ErrStopped)
+	requireCleanedUp(t, e, 1)
+}
+
+func TestCaptureSessionStoppedWithoutConstraintsIsDenied(t *testing.T) {
+	e := newCapEnv(t, 2, 2, fmtARGB)
+	e.cs.setSession(func(session uint32, _ int) { e.cs.srv.write(frame(session, 5, nil)) })
+	var f capture.Frame
+	err := e.cp.Capture(capCtx(t), e.tl, &f)
+	require.ErrorIs(t, err, capture.ErrDenied)
+	require.NotErrorIs(t, err, capture.ErrStopped)
+}
