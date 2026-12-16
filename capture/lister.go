@@ -46,6 +46,7 @@ type Lister struct {
 	mu      sync.Mutex
 	nextSeq uint32
 	parked  []op
+	stopped bool // Close ran: park drops events
 
 	// Owner goroutine only.
 	work    []op
@@ -110,6 +111,10 @@ func (l *Lister) onToplevel(h *extforeigntoplevellist.ExtForeignToplevelHandle) 
 
 func (l *Lister) park(o op) {
 	l.mu.Lock()
+	if l.stopped {
+		l.mu.Unlock()
+		return
+	}
 	l.parked = append(l.parked, o)
 	l.mu.Unlock()
 	select {
@@ -187,14 +192,29 @@ func (l *Lister) find(seq uint32) int {
 	return -1
 }
 
-// Close stops the list and destroys it and the remaining handles. Owner
-// goroutine only; further Dispatch calls do nothing.
+// Close stops the list and destroys it, the known handles and the handles
+// announced but not yet applied by Dispatch. It does not wait for the
+// compositor's finished event: a toplevel announced after Close is dropped
+// and its handle is released with the connection. Owner goroutine only;
+// further Dispatch calls do nothing.
 func (l *Lister) Close() error {
 	if l.closed {
 		return nil
 	}
 	l.closed = true
+	l.mu.Lock()
+	l.stopped = true
+	parked := l.parked
+	l.parked = nil
+	l.mu.Unlock()
 	var err error
+	for i := range parked {
+		if parked[i].kind == opNew && parked[i].h != nil {
+			if e := parked[i].h.Destroy(); e != nil && err == nil {
+				err = e
+			}
+		}
+	}
 	for i := range l.entries {
 		if h := l.entries[i].handle; h != nil {
 			if e := h.Destroy(); e != nil && err == nil {

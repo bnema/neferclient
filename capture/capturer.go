@@ -49,7 +49,9 @@ type Capturer struct {
 	src *extimagecapturesource.ExtForeignToplevelImageCaptureSourceManager
 	mgr *extimagecopycapture.ExtImageCopyCaptureManager
 	shm *wayland.Shm
-	buf shmBuffer
+	// shmVersion is the negotiated wl_shm version: release needs 2.
+	shmVersion uint32
+	buf        shmBuffer
 
 	closed bool
 	signal chan struct{}
@@ -76,40 +78,49 @@ func NewCapturer(c *neferclient.Conn, l *Lister, h neferclient.Handler) (*Captur
 	cp.hBufferSize, cp.hShmFormat, cp.hDone = cp.onBufferSize, cp.onShmFormat, cp.onSessionDone
 	cp.hStopped, cp.hReady, cp.hFailed = cp.onStopped, cp.onReady, cp.onFailed
 	var err error
-	if cp.src, err = bindRequired(c, extimagecapturesource.ExtForeignToplevelImageCaptureSourceManagerInterface, 1,
+	if cp.src, _, err = bindRequired(c, extimagecapturesource.ExtForeignToplevelImageCaptureSourceManagerInterface, 1,
 		extimagecapturesource.NewExtForeignToplevelImageCaptureSourceManager); err != nil {
 		return nil, err
 	}
-	if cp.mgr, err = bindRequired(c, extimagecopycapture.ExtImageCopyCaptureManagerInterface, 1,
+	// A bind that fails leaves the managers bound before it: destroy them.
+	if cp.mgr, _, err = bindRequired(c, extimagecopycapture.ExtImageCopyCaptureManagerInterface, 1,
 		extimagecopycapture.NewExtImageCopyCaptureManager); err != nil {
+		_ = cp.src.Destroy()
 		return nil, err
 	}
-	if cp.shm, err = bindRequired(c, wayland.ShmInterface, 1, wayland.NewShm); err != nil {
+	if cp.shm, cp.shmVersion, err = bindRequired(c, wayland.ShmInterface, 2, wayland.NewShm); err != nil {
+		_ = cp.src.Destroy()
+		_ = cp.mgr.Destroy()
 		return nil, err
 	}
 	return cp, nil
 }
 
-func bindRequired[P wl.Proxy](c *neferclient.Conn, iface string, version uint32, newProxy func(*wl.Context) P) (P, error) {
-	p, _, err := c.Bind(iface, version, newProxy)
+func bindRequired[P wl.Proxy](c *neferclient.Conn, iface string, version uint32, newProxy func(*wl.Context) P) (P, uint32, error) {
+	p, v, err := c.Bind(iface, version, newProxy)
 	if err != nil {
 		var zero P
 		if errors.Is(err, neferclient.ErrGlobalNotFound) {
-			return zero, unsupported(&neferclient.CapabilityError{Name: iface, Cause: err})
+			return zero, 0, unsupported(&neferclient.CapabilityError{Name: iface, Cause: err})
 		}
-		return zero, err
+		return zero, 0, err
 	}
-	return p, nil
+	return p, v, nil
 }
 
-// Close destroys the cached buffer and the bound managers.
+// Close destroys the cached buffer and the bound managers. wl_shm.release
+// needs version 2: on a version 1 wl_shm the object is left to the connection.
 func (cp *Capturer) Close() error {
 	if cp.closed {
 		return nil
 	}
 	cp.closed = true
 	err := cp.buf.release()
-	for _, d := range []func() error{cp.src.Destroy, cp.mgr.Destroy, cp.shm.Release} {
+	ds := []func() error{cp.src.Destroy, cp.mgr.Destroy}
+	if cp.shmVersion >= 2 {
+		ds = append(ds, cp.shm.Release)
+	}
+	for _, d := range ds {
 		if e := d(); e != nil && err == nil {
 			err = e
 		}

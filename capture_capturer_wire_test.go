@@ -3,6 +3,7 @@ package neferclient_test
 import (
 	"context"
 	"encoding/binary"
+	"fmt"
 	"runtime"
 	"sync"
 	"testing"
@@ -543,4 +544,51 @@ func TestCaptureNoGoroutineLeak(t *testing.T) {
 		run()
 	}
 	require.Equal(t, before, runtime.NumGoroutine())
+}
+
+func TestCloseReturnsNil(t *testing.T) {
+	for _, shmVersion := range []uint32{1, 2} {
+		t.Run(fmt.Sprintf("wl_shm v%d", shmVersion), func(t *testing.T) {
+			c, srv := connectWire(t, []wireGlobal{{listGlobal, listIface, 1}, {srcMgrGlobal, srcMgrIface, 1},
+				{copyMgrGlobal, copyMgrIface, 1}, {shmGlobal, shmIface, shmVersion}}, nil)
+			l, err := capture.NewLister(c)
+			require.NoError(t, err)
+			cp, err := capture.NewCapturer(c, l, nil)
+			require.NoError(t, err)
+			// A toplevel announced and left parked: Close destroys its handle.
+			announce(srv, srv.waitBound(listGlobal), handleOne, "a", "A", "1")
+			eventually(t, func() bool { return l.Pending() > 0 }, "parked toplevel")
+
+			require.NoError(t, cp.Close())
+			require.NoError(t, cp.Close(), "idempotent")
+			require.NoError(t, l.Close())
+			require.NoError(t, l.Close(), "idempotent")
+		})
+	}
+}
+
+func TestCaptureOversizedBufferIsUnsupported(t *testing.T) {
+	e := newCapEnv(t, 1<<30, 1, fmtARGB) // a 4 GiB row cannot be described in int32
+	var f capture.Frame
+	require.ErrorIs(t, e.cp.Capture(capCtx(t), e.tl, &f), capture.ErrUnsupported)
+	requireCleanedUp(t, e, 0)
+	require.Zero(t, e.cs.count(e.cs.shm.id, 0), "no pool may be created")
+
+	e2 := newCapEnv(t, 1<<16, 1<<16, fmtARGB) // 16 GiB in total
+	require.ErrorIs(t, e2.cp.Capture(capCtx(t), e2.tl, &f), capture.ErrUnsupported)
+	require.Zero(t, e2.cs.count(e2.cs.shm.id, 0))
+}
+
+func TestNewCapturerDestroysManagersOnBindFailure(t *testing.T) {
+	c, srv := connectWire(t, []wireGlobal{{listGlobal, listIface, 1}, {srcMgrGlobal, srcMgrIface, 1},
+		{copyMgrGlobal, copyMgrIface, 1}}, nil) // no wl_shm
+	cs := installCaptureServer(t, srv, 1, 1, fmtARGB)
+	l, err := capture.NewLister(c)
+	require.NoError(t, err)
+	cp, err := capture.NewCapturer(c, l, nil)
+	require.Nil(t, cp)
+	require.ErrorIs(t, err, capture.ErrUnsupported)
+	src, mgr := srv.waitBound(srcMgrGlobal), srv.waitBound(copyMgrGlobal)
+	// destroy is opcode 1 on the source manager and 2 on the copy capture manager.
+	eventually(t, func() bool { return cs.count(src.id, 1) == 1 && cs.count(mgr.id, 2) == 1 }, "manager destroy requests")
 }

@@ -2,6 +2,7 @@ package capture
 
 import (
 	"fmt"
+	"math"
 
 	"bnema.dev/go-wayland-bindings/client/wayland"
 	"golang.org/x/sys/unix"
@@ -28,8 +29,9 @@ func (b *shmBuffer) ensure(shm *wayland.Shm, width, height int, format uint32) e
 	if err := b.release(); err != nil {
 		return err
 	}
-	if width <= 0 || height <= 0 || width > 1<<15 || height > 1<<15 {
-		return fmt.Errorf("capture: unusable buffer size %dx%d", width, height)
+	// The protocol carries sizes, strides and offsets as int32.
+	if width <= 0 || height <= 0 || int64(width)*4 > math.MaxInt32 || int64(width)*int64(height)*4 > math.MaxInt32 {
+		return fmt.Errorf("%w: buffer size %dx%d", ErrUnsupported, width, height)
 	}
 	size := width * height * 4
 	fd, err := unix.MemfdCreate("neferclient-capture", unix.MFD_CLOEXEC)
