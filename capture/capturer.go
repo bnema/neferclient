@@ -145,7 +145,14 @@ func (cp *Capturer) onSessionDone() { cp.update(func(s *capState) { s.done = tru
 func (cp *Capturer) onStopped()     { cp.update(func(s *capState) { s.stopped = true }) }
 func (cp *Capturer) onReady()       { cp.update(func(s *capState) { s.ready = true }) }
 func (cp *Capturer) onFailed(reason uint32) {
-	cp.update(func(s *capState) { s.failed, s.reason = true, reason })
+	cp.update(func(s *capState) {
+		s.failed, s.reason = true, reason
+		if reason == extimagecopycapture.FAILURE_REASON_BUFFER_CONSTRAINTS {
+			// Reset here, on the reader goroutine, so the constraints the
+			// session sends next are never wiped after they were stored.
+			s.gotSize, s.w, s.h, s.formats, s.done = false, 0, 0, 0, false
+		}
+	})
 }
 
 func sessionDone(s *capState) bool { return s.done || s.stopped }
@@ -216,32 +223,44 @@ func (cp *Capturer) Capture(ctx context.Context, t Toplevel, dst *Frame) (err er
 	}
 	defer func() { err = firstErr(err, sess.Destroy()) }()
 
-	if err := cp.wait(ctx, sessionDone); err != nil {
-		return err
+	// A buffer_constraints failure means the compositor changed the buffer
+	// requirements; the session then announces them again. Re-run the
+	// constraints and frame steps once, then give up.
+	for attempt := 0; ; attempt++ {
+		if err := cp.wait(ctx, sessionDone); err != nil {
+			return err
+		}
+		cp.mu.Lock()
+		st := cp.st
+		cp.mu.Unlock()
+		if st.stopped || !st.gotSize {
+			return ErrDenied
+		}
+		var format uint32
+		switch {
+		case st.formats&(1<<formatARGB8888) != 0:
+			format = formatARGB8888
+		case st.formats&(1<<formatXRGB8888) != 0:
+			format = formatXRGB8888
+		default:
+			return ErrUnsupported
+		}
+		if err := cp.buf.ensure(cp.shm, int(st.w), int(st.h), format); err != nil {
+			return err
+		}
+		retry, err := cp.captureFrame(ctx, t, sess, dst)
+		if !retry || attempt == 1 {
+			if retry {
+				err = ErrDenied
+			}
+			return err
+		}
 	}
-	cp.mu.Lock()
-	st := cp.st
-	cp.mu.Unlock()
-	if st.stopped || !st.gotSize {
-		return ErrDenied
-	}
-	var format uint32
-	switch {
-	case st.formats&(1<<formatARGB8888) != 0:
-		format = formatARGB8888
-	case st.formats&(1<<formatXRGB8888) != 0:
-		format = formatXRGB8888
-	default:
-		return ErrUnsupported
-	}
-	if err := cp.buf.ensure(cp.shm, int(st.w), int(st.h), format); err != nil {
-		return err
-	}
-	return cp.captureFrame(ctx, t, sess, dst)
 }
 
 // captureFrame runs create_frame to ready or failed and copies the pixels.
-func (cp *Capturer) captureFrame(ctx context.Context, t Toplevel, sess *extimagecopycapture.ExtImageCopyCaptureSession, dst *Frame) (err error) {
+// retry reports a buffer_constraints failure.
+func (cp *Capturer) captureFrame(ctx context.Context, t Toplevel, sess *extimagecopycapture.ExtImageCopyCaptureSession, dst *Frame) (retry bool, err error) {
 	cp.mu.Lock()
 	cp.st.ready, cp.st.failed = false, false
 	cp.mu.Unlock()
@@ -250,21 +269,21 @@ func (cp *Capturer) captureFrame(ctx context.Context, t Toplevel, sess *extimage
 	fr.OnFailed(cp.hFailed)
 	if err := cp.c.Context().RequestArgs(wl.Request{Proxy: sess, Opcode: 0,
 		Name: "ext_image_copy_capture_session_v1.create_frame", Child: fr}, wl.ArgObject(fr)); err != nil {
-		return err
+		return false, err
 	}
 	defer func() { err = firstErr(err, fr.Destroy()) }()
 
 	if err := fr.AttachBuffer(cp.buf.buf); err != nil {
-		return err
+		return false, err
 	}
 	if err := fr.DamageBuffer(0, 0, int32(cp.buf.width), int32(cp.buf.height)); err != nil {
-		return err
+		return false, err
 	}
 	if err := fr.Capture(); err != nil {
-		return err
+		return false, err
 	}
 	if err := cp.wait(ctx, frameDone); err != nil {
-		return err
+		return false, err
 	}
 	cp.mu.Lock()
 	failed, reason := cp.st.failed, cp.st.reason
@@ -272,19 +291,21 @@ func (cp *Capturer) captureFrame(ctx context.Context, t Toplevel, sess *extimage
 	if !failed {
 		dst.Resize(cp.buf.width, cp.buf.height, cp.buf.stride(), cp.buf.format)
 		copy(dst.Pix, cp.buf.data)
-		return nil
+		return false, nil
 	}
 	switch reason {
+	case extimagecopycapture.FAILURE_REASON_BUFFER_CONSTRAINTS:
+		return true, nil
 	case extimagecopycapture.FAILURE_REASON_STOPPED:
 		if err := cp.l.Dispatch(); err != nil {
-			return err
+			return false, err
 		}
 		if _, live := cp.l.handle(t.ID); !live {
-			return ErrGone
+			return false, ErrGone
 		}
-		return ErrStopped
+		return false, ErrStopped
 	default:
-		return ErrDenied
+		return false, ErrDenied
 	}
 }
 

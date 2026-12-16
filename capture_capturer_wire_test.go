@@ -3,6 +3,7 @@ package neferclient_test
 import (
 	"context"
 	"encoding/binary"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -46,6 +47,89 @@ type captureServer struct {
 	bufs                 map[uint32][]byte // wl_buffer id -> its memory
 	frameBuf             map[uint32]uint32
 	captures             int
+
+	// Object ids the client created, to recognize their requests.
+	sources, sessions, frames []uint32
+	frameSession              map[uint32]uint32
+
+	// Optional overrides of the compositor's answers; nil means the default.
+	// They run on the wire server goroutine and may write events.
+	onSession func(session uint32, n int) // n counts create_session requests
+	onCapture func(frame uint32, n int)   // n counts capture requests
+	nSessions int
+}
+
+func contains(ids []uint32, id uint32) bool {
+	for _, x := range ids {
+		if x == id {
+			return true
+		}
+	}
+	return false
+}
+
+// destroyed counts the destructor requests the server saw for the objects of
+// one kind: source.destroy, session.destroy (op 1) or frame.destroy.
+func (cs *captureServer) destroyed(kind string) int {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	n := 0
+	for _, r := range cs.reqs {
+		switch {
+		case kind == "source" && r.op == 0 && contains(cs.sources, r.obj):
+			n++
+		case kind == "session" && r.op == 1 && contains(cs.sessions, r.obj):
+			n++
+		case kind == "frame" && r.op == 0 && contains(cs.frames, r.obj):
+			n++
+		}
+	}
+	return n
+}
+
+// frameRequests counts requests with opcode op on any frame object.
+func (cs *captureServer) frameRequests(op uint16) int {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	n := 0
+	for _, r := range cs.reqs {
+		if r.op == op && contains(cs.frames, r.obj) {
+			n++
+		}
+	}
+	return n
+}
+
+func (cs *captureServer) setSession(f func(session uint32, n int)) {
+	cs.mu.Lock()
+	cs.onSession = f
+	cs.mu.Unlock()
+}
+
+func (cs *captureServer) setCapture(f func(frame uint32, n int)) {
+	cs.mu.Lock()
+	cs.onCapture = f
+	cs.mu.Unlock()
+}
+
+// sendConstraints announces the buffer constraints on a session.
+func (cs *captureServer) sendConstraints(session uint32) {
+	cs.srv.write(frame(session, 0, appendU32(appendU32(nil, cs.width), cs.height)))
+	for _, f := range cs.formats {
+		cs.srv.write(frame(session, 1, appendU32(nil, f)))
+	}
+	cs.srv.write(frame(session, 4, nil))
+}
+
+// sendPixels writes the pattern into the frame's buffer and answers ready.
+func (cs *captureServer) sendPixels(fr uint32) {
+	cs.mu.Lock()
+	mem := cs.bufs[cs.frameBuf[fr]]
+	cs.mu.Unlock()
+	for i := range mem[:cs.width*cs.height*4] {
+		mem[i] = pattern(i)
+	}
+	cs.srv.write(frame(fr, 3, nil))
 }
 
 func pattern(i int) byte { return byte(i*7 + 3) }
@@ -56,7 +140,7 @@ func installCaptureServer(t *testing.T, srv *wireServer, w, h uint32, formats ..
 	t.Helper()
 	cs := &captureServer{srv: srv, width: w, height: h, formats: formats,
 		pools: map[uint32][]byte{}, bufs: map[uint32][]byte{},
-		frameBuf: map[uint32]uint32{}}
+		frameBuf: map[uint32]uint32{}, frameSession: map[uint32]uint32{}}
 	srv.keepRequestFDs(t)
 	srv.mu.Lock()
 	srv.hook = cs.handle
@@ -90,13 +174,27 @@ func (cs *captureServer) handle(obj uint32, op uint16, body []byte) {
 	cs.mu.Unlock()
 	u := func(i int) uint32 { return binary.LittleEndian.Uint32(body[i*4:]) }
 	switch {
+	case obj == cs.srcMgr.id && op == 0 && cs.srcMgr.id != 0: // create_source(new_id, handle)
+		cs.mu.Lock()
+		cs.sources = append(cs.sources, u(0))
+		cs.mu.Unlock()
 	case obj == cs.copyMgr.id && op == 0 && cs.copyMgr.id != 0: // create_session(new_id, source, options)
 		id := u(0)
-		cs.srv.write(frame(id, 0, appendU32(appendU32(nil, cs.width), cs.height)))
-		for _, f := range cs.formats {
-			cs.srv.write(frame(id, 1, appendU32(nil, f)))
+		cs.mu.Lock()
+		cs.sessions = append(cs.sessions, id)
+		cs.nSessions++
+		fn, n := cs.onSession, cs.nSessions
+		cs.mu.Unlock()
+		if fn != nil {
+			fn(id, n)
+		} else {
+			cs.sendConstraints(id)
 		}
-		cs.srv.write(frame(id, 4, nil))
+	case op == 0 && len(body) == 4 && contains(cs.sessions, obj): // create_frame(new_id)
+		cs.mu.Lock()
+		cs.frames = append(cs.frames, u(0))
+		cs.frameSession[u(0)] = obj
+		cs.mu.Unlock()
 	case obj == cs.shm.id && op == 0 && cs.shm.id != 0: // create_pool(new_id, fd, size)
 		fd := cs.srv.takeFD()
 		size := int(u(1))
@@ -121,13 +219,14 @@ func (cs *captureServer) handle(obj uint32, op uint16, body []byte) {
 		cs.mu.Unlock()
 	case op == 3 && len(body) == 0: // frame.capture
 		cs.mu.Lock()
-		mem := cs.bufs[cs.frameBuf[obj]]
 		cs.captures++
+		fn, n := cs.onCapture, cs.captures
 		cs.mu.Unlock()
-		for i := range mem[:cs.width*cs.height*4] {
-			mem[i] = pattern(i)
+		if fn != nil {
+			fn(obj, n)
+		} else {
+			cs.sendPixels(obj)
 		}
-		cs.srv.write(frame(obj, 3, nil))
 	}
 }
 
@@ -237,7 +336,7 @@ func captureAllocs(t *testing.T, w, h uint32) float64 {
 // capture. The generated bindings allocate one proxy and its handler slice
 // for each of the three protocol objects a capture creates (source, session,
 // frame) and wlturbo allocates a zombie entry when each is destroyed, so the
-// count is not zero. What this guards is that nothing else allocates: the
+// count is not zero (measured: 12). What this guards is that nothing else allocates: the
 // shm buffer, the Frame pixels and the handlers are reused, so the count is a
 // small constant independent of the image size.
 func TestAllocCaptureSteady(t *testing.T) {
@@ -245,6 +344,145 @@ func TestAllocCaptureSteady(t *testing.T) {
 	small := captureAllocs(t, 16, 16)
 	large := captureAllocs(t, 256, 128)
 	t.Logf("allocs per same-size capture: %v (16x16), %v (256x128)", small, large)
-	require.LessOrEqual(t, small, 16.0, "protocol objects only")
+	require.LessOrEqual(t, small, 12.0, "measured: protocol objects only")
 	require.InDelta(t, small, large, 1, "allocations must not grow with the image size")
+}
+
+// capSettle returns once the server has handled every request sent so far: it
+// answers requests in order, so a roundtrip is a barrier. No sleeping.
+func capSettle(t *testing.T, e *capEnv) {
+	t.Helper()
+	require.NoError(t, e.c.Roundtrip())
+}
+
+// requireCleanedUp waits until the server has seen the destroy requests, then
+// checks the exact counts. It polls the server's record instead of using a
+// roundtrip: wireServer answers every argument-less destructor with a
+// delete_id, which a server-allocated toplevel handle must not receive.
+func requireCleanedUp(t *testing.T, e *capEnv, frames int) {
+	t.Helper()
+	eventually(t, func() bool {
+		return e.cs.destroyed("source") >= 1 && e.cs.destroyed("session") >= 1 && e.cs.destroyed("frame") >= frames
+	}, "destroy requests")
+	require.Equal(t, 1, e.cs.destroyed("source"), "source destroyed")
+	require.Equal(t, 1, e.cs.destroyed("session"), "session destroyed")
+	require.Equal(t, frames, e.cs.destroyed("frame"), "frames destroyed")
+}
+
+func TestCaptureSessionStoppedIsDenied(t *testing.T) {
+	e := newCapEnv(t, 2, 2, fmtARGB)
+	e.cs.setSession(func(session uint32, _ int) { e.cs.srv.write(frame(session, 5, nil)) })
+	var f capture.Frame
+	require.ErrorIs(t, e.cp.Capture(context.Background(), e.tl, &f), capture.ErrDenied)
+	requireCleanedUp(t, e, 0)
+}
+
+func failFrame(e *capEnv, reason uint32) func(uint32, int) {
+	return func(fr uint32, _ int) { e.cs.srv.write(frame(fr, 4, appendU32(nil, reason))) }
+}
+
+func TestCaptureFailedStoppedAfterClosedIsGone(t *testing.T) {
+	e := newCapEnv(t, 2, 2, fmtARGB)
+	e.cs.setCapture(func(fr uint32, n int) {
+		e.cs.srv.write(frame(handleOne, opHClosed, nil)) // queued before the failure
+		failFrame(e, 2)(fr, n)
+	})
+	var f capture.Frame
+	require.ErrorIs(t, e.cp.Capture(context.Background(), e.tl, &f), capture.ErrGone)
+	requireCleanedUp(t, e, 1)
+}
+
+func TestCaptureFailedStoppedAliveIsStopped(t *testing.T) {
+	e := newCapEnv(t, 2, 2, fmtARGB)
+	e.cs.setCapture(failFrame(e, 2))
+	var f capture.Frame
+	err := e.cp.Capture(context.Background(), e.tl, &f)
+	require.ErrorIs(t, err, capture.ErrStopped)
+	require.NotErrorIs(t, err, capture.ErrGone)
+	requireCleanedUp(t, e, 1)
+}
+
+func TestCaptureFailedUnknownIsDenied(t *testing.T) {
+	e := newCapEnv(t, 2, 2, fmtARGB)
+	e.cs.setCapture(failFrame(e, 0))
+	var f capture.Frame
+	require.ErrorIs(t, e.cp.Capture(context.Background(), e.tl, &f), capture.ErrDenied)
+	requireCleanedUp(t, e, 1)
+}
+
+func TestCaptureBufferConstraintsRetriesOnce(t *testing.T) {
+	e := newCapEnv(t, 4, 4, fmtARGB)
+	var sess uint32
+	e.cs.setSession(func(session uint32, _ int) { sess = session; e.cs.sendConstraints(session) })
+	e.cs.setCapture(func(fr uint32, n int) {
+		if n == 1 { // the constraints changed: fail, then announce the new ones
+			e.cs.srv.write(frame(fr, 4, appendU32(nil, 1)))
+			e.cs.sendConstraints(sess)
+			return
+		}
+		e.cs.sendPixels(fr)
+	})
+	var f capture.Frame
+	require.NoError(t, e.cp.Capture(context.Background(), e.tl, &f))
+	require.Len(t, f.Pix, 64)
+	for i, b := range f.Pix {
+		if b != pattern(i) {
+			t.Fatalf("pixel byte %d = %d, want %d", i, b, pattern(i))
+		}
+	}
+	requireCleanedUp(t, e, 2)
+	require.Equal(t, 2, e.cs.frameRequests(1), "attach_buffer once per frame")
+	require.Equal(t, 2, e.cs.frameRequests(3), "capture once per frame")
+	require.Equal(t, 1, e.cs.count(e.cs.copyMgr.id, 0), "one session")
+}
+
+func TestCaptureBufferConstraintsTwiceIsDenied(t *testing.T) {
+	e := newCapEnv(t, 4, 4, fmtARGB)
+	var sess uint32
+	e.cs.setSession(func(session uint32, _ int) { sess = session; e.cs.sendConstraints(session) })
+	e.cs.setCapture(func(fr uint32, _ int) {
+		e.cs.srv.write(frame(fr, 4, appendU32(nil, 1)))
+		e.cs.sendConstraints(sess)
+	})
+	var f capture.Frame
+	require.ErrorIs(t, e.cp.Capture(context.Background(), e.tl, &f), capture.ErrDenied)
+	requireCleanedUp(t, e, 2)
+	require.Equal(t, 2, e.cs.frameRequests(3), "exactly one retry")
+}
+
+// cancelOnCapture makes the server cancel ctx when it receives the capture
+// request, which is the moment Capture starts waiting for ready.
+func cancelOnCapture(e *capEnv, cancel context.CancelFunc) {
+	e.cs.setCapture(func(uint32, int) { cancel() })
+}
+
+func TestCaptureCancelWhileWaitingForReady(t *testing.T) {
+	e := newCapEnv(t, 2, 2, fmtARGB)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cancelOnCapture(e, cancel)
+
+	var f capture.Frame
+	require.ErrorIs(t, e.cp.Capture(ctx, e.tl, &f), context.Canceled)
+	requireCleanedUp(t, e, 1)
+}
+
+func TestCaptureNoGoroutineLeak(t *testing.T) {
+	e := newCapEnv(t, 2, 2, fmtARGB)
+	var f capture.Frame
+	run := func() {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancelOnCapture(e, cancel)
+		require.ErrorIs(t, e.cp.Capture(ctx, e.tl, &f), context.Canceled)
+		cancel()
+		e.cs.setCapture(nil)
+		require.NoError(t, e.cp.Capture(context.Background(), e.tl, &f))
+		capSettle(t, e)
+	}
+	run() // warm-up: lazily started runtime goroutines
+	before := runtime.NumGoroutine()
+	for range 10 {
+		run()
+	}
+	require.Equal(t, before, runtime.NumGoroutine())
 }
