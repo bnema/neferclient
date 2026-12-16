@@ -23,11 +23,14 @@ const (
 // session and frame are destroyed before the next capture resets the state,
 // and wlturbo drops the late events of a destroyed object.
 type capState struct {
-	// session
+	// session: the latest constraint batch. A batch is the buffer_size and
+	// shm_format events up to the next done; the first event after a done
+	// starts a new one and drops the old values.
 	gotSize bool
 	w, h    uint32
 	formats uint8 // bit 0: argb8888, bit 1: xrgb8888
-	done    bool
+	inBatch bool  // constraint events arrived since the last done
+	done    bool  // a batch is complete
 	stopped bool
 
 	// frame
@@ -129,33 +132,38 @@ func (cp *Capturer) update(f func(*capState)) {
 	cp.notify()
 }
 
+// startBatch drops the previous constraints when the first event of a new
+// batch arrives.
+func (s *capState) startBatch() {
+	if !s.inBatch {
+		s.inBatch = true
+		s.gotSize, s.w, s.h, s.formats = false, 0, 0, 0
+	}
+}
+
 func (cp *Capturer) onBufferSize(w, h uint32) {
-	cp.update(func(s *capState) { s.gotSize, s.w, s.h = true, w, h })
+	cp.update(func(s *capState) { s.startBatch(); s.gotSize, s.w, s.h = true, w, h })
 }
 
 func (cp *Capturer) onShmFormat(f uint32) {
 	cp.update(func(s *capState) {
+		s.startBatch()
 		if f <= formatXRGB8888 {
 			s.formats |= 1 << f
 		}
 	})
 }
 
-func (cp *Capturer) onSessionDone() { cp.update(func(s *capState) { s.done = true }) }
+func (cp *Capturer) onSessionDone() { cp.update(func(s *capState) { s.inBatch, s.done = false, true }) }
 func (cp *Capturer) onStopped()     { cp.update(func(s *capState) { s.stopped = true }) }
 func (cp *Capturer) onReady()       { cp.update(func(s *capState) { s.ready = true }) }
 func (cp *Capturer) onFailed(reason uint32) {
-	cp.update(func(s *capState) {
-		s.failed, s.reason = true, reason
-		if reason == extimagecopycapture.FAILURE_REASON_BUFFER_CONSTRAINTS {
-			// Reset here, on the reader goroutine, so the constraints the
-			// session sends next are never wiped after they were stored.
-			s.gotSize, s.w, s.h, s.formats, s.done = false, 0, 0, 0, false
-		}
-	})
+	// The constraints stay as stored: NeferWL sends a new batch before this
+	// event, and none when the size did not change.
+	cp.update(func(s *capState) { s.failed, s.reason = true, reason })
 }
 
-func sessionDone(s *capState) bool { return s.done || s.stopped }
+func sessionDone(s *capState) bool { return (s.done && !s.inBatch) || s.stopped }
 func frameDone(s *capState) bool   { return s.ready || s.failed }
 
 // wait blocks until cond holds, dispatching the connection's events and
@@ -223,9 +231,11 @@ func (cp *Capturer) Capture(ctx context.Context, t Toplevel, dst *Frame) (err er
 	}
 	defer func() { err = firstErr(err, sess.Destroy()) }()
 
-	// A buffer_constraints failure means the compositor changed the buffer
-	// requirements; the session then announces them again. Re-run the
-	// constraints and frame steps once, then give up.
+	// A buffer_constraints failure means the buffer did not match what the
+	// compositor now expects. It sends the new constraints before the failure,
+	// or none when the size is unchanged, so the retry does not wait for a new
+	// done: it uses the latest stored batch (and only waits for one that is
+	// still arriving). One retry, then give up.
 	for attempt := 0; ; attempt++ {
 		if err := cp.wait(ctx, sessionDone); err != nil {
 			return err

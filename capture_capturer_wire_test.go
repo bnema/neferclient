@@ -410,44 +410,102 @@ func TestCaptureFailedUnknownIsDenied(t *testing.T) {
 	requireCleanedUp(t, e, 1)
 }
 
+// capCtx returns a context with a deadline, so that a regression that waits
+// for an event which never comes fails fast instead of hanging.
+func capCtx(t *testing.T) context.Context {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	t.Cleanup(cancel)
+	return ctx
+}
+
+// failConstraints answers the first capture with a buffer_constraints
+// failure, in the order given by order, then the following ones with pixels.
+func failConstraints(e *capEnv, order string) {
+	var sess uint32
+	e.cs.setSession(func(session uint32, _ int) { sess = session; e.cs.sendConstraints(session) })
+	e.cs.setCapture(func(fr uint32, n int) {
+		if n > 1 {
+			e.cs.sendPixels(fr)
+			return
+		}
+		switch order {
+		case "constraints-first": // NeferWL's order when the size changed
+			e.cs.sendConstraints(sess)
+			e.cs.srv.write(frame(fr, 4, appendU32(nil, 1)))
+		case "failed-first":
+			e.cs.srv.write(frame(fr, 4, appendU32(nil, 1)))
+			e.cs.sendConstraints(sess)
+		case "no-constraints": // NeferWL sends none when the size did not change
+			e.cs.srv.write(frame(fr, 4, appendU32(nil, 1)))
+		}
+	})
+}
+
 func TestCaptureBufferConstraintsRetriesOnce(t *testing.T) {
+	for _, order := range []string{"constraints-first", "failed-first", "no-constraints"} {
+		t.Run(order, func(t *testing.T) {
+			e := newCapEnv(t, 4, 4, fmtARGB)
+			failConstraints(e, order)
+			var f capture.Frame
+			require.NoError(t, e.cp.Capture(capCtx(t), e.tl, &f))
+			require.Len(t, f.Pix, 64)
+			for i, b := range f.Pix {
+				if b != pattern(i) {
+					t.Fatalf("pixel byte %d = %d, want %d", i, b, pattern(i))
+				}
+			}
+			requireCleanedUp(t, e, 2)
+			require.Equal(t, 2, e.cs.frameRequests(1), "attach_buffer once per frame")
+			require.Equal(t, 2, e.cs.frameRequests(3), "capture once per frame")
+			require.Equal(t, 1, e.cs.count(e.cs.copyMgr.id, 0), "one session")
+		})
+	}
+}
+
+func TestCaptureBufferConstraintsUseLatestBatch(t *testing.T) {
 	e := newCapEnv(t, 4, 4, fmtARGB)
 	var sess uint32
 	e.cs.setSession(func(session uint32, _ int) { sess = session; e.cs.sendConstraints(session) })
 	e.cs.setCapture(func(fr uint32, n int) {
-		if n == 1 { // the constraints changed: fail, then announce the new ones
-			e.cs.srv.write(frame(fr, 4, appendU32(nil, 1)))
+		if n == 1 { // the target grew: new batch first, then the failure
+			e.cs.width, e.cs.height = 8, 2
 			e.cs.sendConstraints(sess)
+			e.cs.srv.write(frame(fr, 4, appendU32(nil, 1)))
 			return
 		}
 		e.cs.sendPixels(fr)
 	})
 	var f capture.Frame
-	require.NoError(t, e.cp.Capture(context.Background(), e.tl, &f))
-	require.Len(t, f.Pix, 64)
-	for i, b := range f.Pix {
-		if b != pattern(i) {
-			t.Fatalf("pixel byte %d = %d, want %d", i, b, pattern(i))
-		}
-	}
-	requireCleanedUp(t, e, 2)
-	require.Equal(t, 2, e.cs.frameRequests(1), "attach_buffer once per frame")
-	require.Equal(t, 2, e.cs.frameRequests(3), "capture once per frame")
-	require.Equal(t, 1, e.cs.count(e.cs.copyMgr.id, 0), "one session")
+	require.NoError(t, e.cp.Capture(capCtx(t), e.tl, &f))
+	require.Equal(t, 8, f.Width)
+	require.Equal(t, 2, f.Height)
 }
 
 func TestCaptureBufferConstraintsTwiceIsDenied(t *testing.T) {
-	e := newCapEnv(t, 4, 4, fmtARGB)
-	var sess uint32
-	e.cs.setSession(func(session uint32, _ int) { sess = session; e.cs.sendConstraints(session) })
-	e.cs.setCapture(func(fr uint32, _ int) {
-		e.cs.srv.write(frame(fr, 4, appendU32(nil, 1)))
-		e.cs.sendConstraints(sess)
-	})
-	var f capture.Frame
-	require.ErrorIs(t, e.cp.Capture(context.Background(), e.tl, &f), capture.ErrDenied)
-	requireCleanedUp(t, e, 2)
-	require.Equal(t, 2, e.cs.frameRequests(3), "exactly one retry")
+	for _, order := range []string{"constraints-first", "failed-first", "no-constraints"} {
+		t.Run(order, func(t *testing.T) {
+			e := newCapEnv(t, 4, 4, fmtARGB)
+			var sess uint32
+			e.cs.setSession(func(session uint32, _ int) { sess = session; e.cs.sendConstraints(session) })
+			e.cs.setCapture(func(fr uint32, _ int) {
+				switch order {
+				case "constraints-first":
+					e.cs.sendConstraints(sess)
+					e.cs.srv.write(frame(fr, 4, appendU32(nil, 1)))
+				case "failed-first":
+					e.cs.srv.write(frame(fr, 4, appendU32(nil, 1)))
+					e.cs.sendConstraints(sess)
+				default:
+					e.cs.srv.write(frame(fr, 4, appendU32(nil, 1)))
+				}
+			})
+			var f capture.Frame
+			require.ErrorIs(t, e.cp.Capture(capCtx(t), e.tl, &f), capture.ErrDenied)
+			requireCleanedUp(t, e, 2)
+			require.Equal(t, 2, e.cs.frameRequests(3), "exactly one retry")
+		})
+	}
 }
 
 // cancelOnCapture makes the server cancel ctx when it receives the capture
