@@ -19,10 +19,12 @@ const (
 	formatXRGB8888 = wayland.FORMAT_XRGB8888
 )
 
-// capState is what the reader goroutine reports to Capture. Handlers are
-// plain method values created once, so a capture allocates no closures; the
-// session and frame are destroyed before the next capture resets the state,
-// and wlturbo drops the late events of a destroyed object.
+// capState is what the reader goroutine reports to Capture. It belongs to a
+// sessState, whose handlers are plain method values created once, so a
+// capture allocates no closures. wlturbo can still dispatch an event of the
+// previous session just before its owner destroys it: each capture therefore
+// uses the other of two sessStates, and events of a state that is not
+// Capturer.cur are ignored.
 type capState struct {
 	// session: the latest constraint batch. A batch is the buffer_size and
 	// shm_format events up to the next done; the first event after a done
@@ -57,16 +59,33 @@ type Capturer struct {
 	closed bool
 	signal chan struct{}
 
-	// Method values made once: a handler registration then adds no closure.
+	// mu guards cur and the capState of both sessions.
+	mu   sync.Mutex
+	cur  *sessState
+	sess [2]*sessState
+	next int
+}
+
+// sessState is the state and the handlers of one capture. Two are
+// preallocated and alternate, so a late event of the previous session cannot
+// write into the state of the current one.
+type sessState struct {
+	cp *Capturer
+	st capState
+
 	hBufferSize func(w, h uint32)
 	hShmFormat  func(f uint32)
 	hDone       func()
 	hStopped    func()
 	hReady      func()
 	hFailed     func(reason uint32)
+}
 
-	mu sync.Mutex
-	st capState
+func newSessState(cp *Capturer) *sessState {
+	s := &sessState{cp: cp}
+	s.hBufferSize, s.hShmFormat, s.hDone = s.onBufferSize, s.onShmFormat, s.onSessionDone
+	s.hStopped, s.hReady, s.hFailed = s.onStopped, s.onReady, s.onFailed
+	return s
 }
 
 // NewCapturer binds the toplevel capture source manager, the copy capture
@@ -76,8 +95,7 @@ type Capturer struct {
 // Capture dispatches while it waits; nil discards them.
 func NewCapturer(c *neferclient.Conn, l *Lister, h neferclient.Handler) (*Capturer, error) {
 	cp := &Capturer{c: c, l: l, h: h, signal: make(chan struct{}, 1)}
-	cp.hBufferSize, cp.hShmFormat, cp.hDone = cp.onBufferSize, cp.onShmFormat, cp.onSessionDone
-	cp.hStopped, cp.hReady, cp.hFailed = cp.onStopped, cp.onReady, cp.onFailed
+	cp.sess = [2]*sessState{newSessState(cp), newSessState(cp)}
 	var err error
 	if cp.src, _, err = bindRequired(c, extimagecapturesource.ExtForeignToplevelImageCaptureSourceManagerInterface, 1,
 		extimagecapturesource.NewExtForeignToplevelImageCaptureSourceManager); err != nil {
@@ -136,12 +154,18 @@ func (cp *Capturer) notify() {
 	}
 }
 
-// update runs f on the shared state under the lock and wakes the waiter.
-func (cp *Capturer) update(f func(*capState)) {
-	cp.mu.Lock()
-	f(&cp.st)
-	cp.mu.Unlock()
-	cp.notify()
+// update runs f on the state under the lock and wakes the waiter, unless s is
+// not the current session: the event is a late one of a previous capture.
+func (s *sessState) update(f func(*capState)) {
+	s.cp.mu.Lock()
+	cur := s.cp.cur == s
+	if cur {
+		f(&s.st)
+	}
+	s.cp.mu.Unlock()
+	if cur {
+		s.cp.notify()
+	}
 }
 
 // startBatch drops the previous constraints when the first event of a new
@@ -153,12 +177,12 @@ func (s *capState) startBatch() {
 	}
 }
 
-func (cp *Capturer) onBufferSize(w, h uint32) {
-	cp.update(func(s *capState) { s.startBatch(); s.gotSize, s.w, s.h = true, w, h })
+func (s *sessState) onBufferSize(w, h uint32) {
+	s.update(func(s *capState) { s.startBatch(); s.gotSize, s.w, s.h = true, w, h })
 }
 
-func (cp *Capturer) onShmFormat(f uint32) {
-	cp.update(func(s *capState) {
+func (s *sessState) onShmFormat(f uint32) {
+	s.update(func(s *capState) {
 		s.startBatch()
 		if f <= formatXRGB8888 {
 			s.formats |= 1 << f
@@ -166,13 +190,13 @@ func (cp *Capturer) onShmFormat(f uint32) {
 	})
 }
 
-func (cp *Capturer) onSessionDone() { cp.update(func(s *capState) { s.inBatch, s.done = false, true }) }
-func (cp *Capturer) onStopped()     { cp.update(func(s *capState) { s.stopped = true }) }
-func (cp *Capturer) onReady()       { cp.update(func(s *capState) { s.ready = true }) }
-func (cp *Capturer) onFailed(reason uint32) {
+func (s *sessState) onSessionDone() { s.update(func(s *capState) { s.inBatch, s.done = false, true }) }
+func (s *sessState) onStopped()     { s.update(func(s *capState) { s.stopped = true }) }
+func (s *sessState) onReady()       { s.update(func(s *capState) { s.ready = true }) }
+func (s *sessState) onFailed(reason uint32) {
 	// The constraints stay as stored: NeferWL sends a new batch before this
 	// event, and none when the size did not change.
-	cp.update(func(s *capState) { s.failed, s.reason = true, reason })
+	s.update(func(s *capState) { s.failed, s.reason = true, reason })
 }
 
 func sessionDone(s *capState) bool { return (s.done && !s.inBatch) || s.stopped }
@@ -184,8 +208,8 @@ func frameDone(s *capState) bool   { return s.ready || s.failed }
 func (cp *Capturer) wait(ctx context.Context, cond func(*capState) bool) (capState, error) {
 	for {
 		cp.mu.Lock()
-		ok := cond(&cp.st)
-		st := cp.st // taken under the lock that saw cond true
+		ok := cond(&cp.cur.st)
+		st := cp.cur.st // taken under the lock that saw cond true
 		cp.mu.Unlock()
 		if ok {
 			return st, nil
@@ -235,13 +259,16 @@ func (cp *Capturer) Capture(ctx context.Context, t Toplevel, dst *Frame) (err er
 	defer func() { err = firstErr(err, step("destroy source", src.Destroy())) }()
 
 	cp.mu.Lock()
-	cp.st = capState{}
+	cp.next ^= 1
+	ss := cp.sess[cp.next]
+	ss.st = capState{}
+	cp.cur = ss
 	cp.mu.Unlock()
 	sess := extimagecopycapture.NewExtImageCopyCaptureSession(cp.c.Context())
-	sess.OnBufferSize(cp.hBufferSize)
-	sess.OnShmFormat(cp.hShmFormat)
-	sess.OnDone(cp.hDone)
-	sess.OnStopped(cp.hStopped)
+	sess.OnBufferSize(ss.hBufferSize)
+	sess.OnShmFormat(ss.hShmFormat)
+	sess.OnDone(ss.hDone)
+	sess.OnStopped(ss.hStopped)
 	// Options 0: no cursor. The handlers are in place before the request, as
 	// the compositor's first events can arrive right after it.
 	if err := cp.c.Context().RequestArgs(wl.Request{Proxy: cp.mgr, Opcode: 0,
@@ -298,11 +325,12 @@ func (cp *Capturer) Capture(ctx context.Context, t Toplevel, dst *Frame) (err er
 // retry reports a buffer_constraints failure.
 func (cp *Capturer) captureFrame(ctx context.Context, t Toplevel, sess *extimagecopycapture.ExtImageCopyCaptureSession, dst *Frame) (retry bool, err error) {
 	cp.mu.Lock()
-	cp.st.ready, cp.st.failed = false, false
+	ss := cp.cur
+	ss.st.ready, ss.st.failed = false, false
 	cp.mu.Unlock()
 	fr := extimagecopycapture.NewExtImageCopyCaptureFrame(cp.c.Context())
-	fr.OnReady(cp.hReady)
-	fr.OnFailed(cp.hFailed)
+	fr.OnReady(ss.hReady)
+	fr.OnFailed(ss.hFailed)
 	if err := cp.c.Context().RequestArgs(wl.Request{Proxy: sess, Opcode: 0,
 		Name: "ext_image_copy_capture_session_v1.create_frame", Child: fr}, wl.ArgObject(fr)); err != nil {
 		return false, step("create frame", err)

@@ -668,3 +668,24 @@ func TestCaptureSessionStoppedWithoutConstraintsIsDenied(t *testing.T) {
 	require.ErrorIs(t, err, capture.ErrDenied)
 	require.NotErrorIs(t, err, capture.ErrStopped)
 }
+
+// Events of the first session that follow its ready (stopped, a new
+// constraints batch, done) must not affect the next capture.
+func TestCaptureLateEventsOfPreviousSessionIgnored(t *testing.T) {
+	e := newCapEnv(t, 3, 3, fmtARGB)
+	var sess uint32
+	e.cs.setSession(func(session uint32, _ int) { sess = session; e.cs.sendConstraints(session) })
+	e.cs.setCapture(func(fr uint32, n int) {
+		e.cs.sendPixels(fr)
+		if n == 1 {
+			e.cs.srv.write(frame(sess, 5, nil))
+			e.cs.srv.write(frame(sess, 0, appendU32(appendU32(nil, 9), 9)))
+			e.cs.srv.write(frame(sess, 4, nil))
+		}
+	})
+	var f capture.Frame
+	for range 3 {
+		require.NoError(t, e.cp.Capture(capCtx(t), e.tl, &f))
+		require.Len(t, f.Pix, 36)
+	}
+}
