@@ -12,12 +12,13 @@ import (
 	"golang.org/x/sys/unix"
 
 	"bnema.dev/neferclient"
+	"bnema.dev/neferclient/internal/testheadless"
 	neferclientmocks "bnema.dev/neferclient/mocks"
 )
 
 func connectHeadless(t *testing.T) *neferclient.Conn {
 	t.Helper()
-	socket := startHeadless(t)
+	socket := testheadless.Start(t).Socket
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	for {
