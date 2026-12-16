@@ -35,6 +35,8 @@ The program that calls `Capture` must therefore be listed there. **NeferVox must
 
 Everything runs on the connection's owner goroutine, like the rest of neferclient. `Capture` dispatches the connection's events while it waits, and hands them to the `Handler` you pass to `NewCapturer` (nil discards them).
 
+`Capture` also calls `Lister.Dispatch`, which replaces the slice `Lister.Toplevels()` returned. Keep the `Toplevel` values you need (they are copies), not the slice: do not range over an old `Toplevels()` result across a `Capture` call.
+
 ```go
 conn, err := neferclient.Connect(ctx, "")
 if err != nil {
@@ -70,7 +72,7 @@ for target.ID == 0 {
 	}
 	for _, t := range lister.Toplevels() { // valid until the next lister.Dispatch
 		if t.AppID == "firefox" {
-			target = t
+			target = t // a copy: the slice is not kept
 		}
 	}
 }
@@ -95,12 +97,14 @@ for range 10 {
 | Error | Meaning |
 |---|---|
 | `ErrUnsupported` | A required global is missing (also matches `*neferclient.CapabilityError`), or the compositor offers no `argb8888`/`xrgb8888` shm format. |
-| `ErrDenied` | The compositor refused: the session was stopped before a frame, or the frame failed for an unknown reason, or after two `buffer_constraints` failures. |
-| `ErrGone` | The toplevel is closed or the handle is stale. No request is sent for a stale handle. |
+| `ErrDenied` | The compositor refused: the session was stopped before a frame while the toplevel is alive, or the frame failed for an unknown reason, or after two `buffer_constraints` failures. |
+| `ErrGone` | The toplevel is closed or the handle is stale, including a session or frame stopped because it closed. No request is sent for a stale handle. |
 | `ErrStopped` | The capture session was stopped while the toplevel is still alive. |
 | `ctx.Err()` | `ctx` ended first. The source, session and frame are destroyed. |
 
-A `buffer_constraints` failure is retried once, with the new constraints, before `ErrDenied`.
+Transport and binding errors are wrapped with the failing step (`capture: create session: ...`) and keep their cause for `errors.Is` and `errors.As`; always match the sentinels with `errors.Is`.
+
+A `buffer_constraints` failure is retried once, at once, with the latest constraints the compositor sent (it sends new ones before the failure, or none when the size did not change), before `ErrDenied`. A buffer larger than the protocol can describe (int32 sizes) is `ErrUnsupported`.
 
 ### Allocations
 

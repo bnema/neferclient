@@ -3,6 +3,7 @@ package capture
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 
 	"bnema.dev/go-wayland-bindings/client/extimagecapturesource"
@@ -191,7 +192,7 @@ func (cp *Capturer) wait(ctx context.Context, cond func(*capState) bool) error {
 		case <-cp.signal:
 		case <-cp.c.Wake():
 			if err := cp.c.Dispatch(cp.h); err != nil {
-				return err
+				return step("dispatch", err)
 			}
 		case <-ctx.Done():
 			return ctx.Err()
@@ -203,8 +204,14 @@ func (cp *Capturer) wait(ctx context.Context, cond func(*capState) bool) error {
 // small. The toplevel is captured without the cursor and without any overlay.
 // It returns [ErrGone] for a closed or unknown toplevel without sending a
 // request, [ErrDenied] when the compositor refuses, [ErrUnsupported] when no
-// usable shm format is offered and ctx.Err() when ctx ends first. The source,
-// session and frame objects are destroyed on every path.
+// usable shm format is offered and ctx.Err() when ctx ends first. Transport
+// and binding errors are wrapped with the failing step ("capture: create
+// session: ..."): match the sentinels with errors.Is. The source, session
+// and frame objects are destroyed on every path.
+//
+// Capture calls [Lister.Dispatch], which replaces the slice [Lister.Toplevels]
+// returned earlier: copy what you need from that slice (the Toplevel value t
+// is a copy) before calling Capture and do not read the old slice afterwards.
 func (cp *Capturer) Capture(ctx context.Context, t Toplevel, dst *Frame) (err error) {
 	if cp.closed {
 		return neferclient.ErrClosed
@@ -213,7 +220,7 @@ func (cp *Capturer) Capture(ctx context.Context, t Toplevel, dst *Frame) (err er
 		return err
 	}
 	if err := cp.l.Dispatch(); err != nil {
-		return err
+		return step("apply toplevel events", err)
 	}
 	handle, ok := cp.l.handle(t.ID)
 	if !ok {
@@ -221,9 +228,9 @@ func (cp *Capturer) Capture(ctx context.Context, t Toplevel, dst *Frame) (err er
 	}
 	src, err := cp.src.CreateSource(handle)
 	if err != nil {
-		return err
+		return step("create source", err)
 	}
-	defer func() { err = firstErr(err, src.Destroy()) }()
+	defer func() { err = firstErr(err, step("destroy source", src.Destroy())) }()
 
 	cp.mu.Lock()
 	cp.st = capState{}
@@ -238,9 +245,9 @@ func (cp *Capturer) Capture(ctx context.Context, t Toplevel, dst *Frame) (err er
 	if err := cp.c.Context().RequestArgs(wl.Request{Proxy: cp.mgr, Opcode: 0,
 		Name: "ext_image_copy_capture_manager_v1.create_session", Child: sess},
 		wl.ArgObject(sess), wl.ArgObject(src), wl.ArgUint(0)); err != nil {
-		return err
+		return step("create session", err)
 	}
-	defer func() { err = firstErr(err, sess.Destroy()) }()
+	defer func() { err = firstErr(err, step("destroy session", sess.Destroy())) }()
 
 	// A buffer_constraints failure means the buffer did not match what the
 	// compositor now expects. It sends the new constraints before the failure,
@@ -255,7 +262,10 @@ func (cp *Capturer) Capture(ctx context.Context, t Toplevel, dst *Frame) (err er
 		st := cp.st
 		cp.mu.Unlock()
 		if st.stopped || !st.gotSize {
-			return ErrDenied
+			// The compositor stops a session of a toplevel that went away as
+			// well as one it refuses: tell them apart by the toplevel's
+			// liveness.
+			return cp.stoppedErr(t, ErrDenied)
 		}
 		var format uint32
 		switch {
@@ -267,7 +277,7 @@ func (cp *Capturer) Capture(ctx context.Context, t Toplevel, dst *Frame) (err er
 			return ErrUnsupported
 		}
 		if err := cp.buf.ensure(cp.shm, int(st.w), int(st.h), format); err != nil {
-			return err
+			return step("allocate buffer", err)
 		}
 		retry, err := cp.captureFrame(ctx, t, sess, dst)
 		if !retry || attempt == 1 {
@@ -290,18 +300,18 @@ func (cp *Capturer) captureFrame(ctx context.Context, t Toplevel, sess *extimage
 	fr.OnFailed(cp.hFailed)
 	if err := cp.c.Context().RequestArgs(wl.Request{Proxy: sess, Opcode: 0,
 		Name: "ext_image_copy_capture_session_v1.create_frame", Child: fr}, wl.ArgObject(fr)); err != nil {
-		return false, err
+		return false, step("create frame", err)
 	}
-	defer func() { err = firstErr(err, fr.Destroy()) }()
+	defer func() { err = firstErr(err, step("destroy frame", fr.Destroy())) }()
 
 	if err := fr.AttachBuffer(cp.buf.buf); err != nil {
-		return false, err
+		return false, step("attach buffer", err)
 	}
 	if err := fr.DamageBuffer(0, 0, int32(cp.buf.width), int32(cp.buf.height)); err != nil {
-		return false, err
+		return false, step("damage buffer", err)
 	}
 	if err := fr.Capture(); err != nil {
-		return false, err
+		return false, step("capture", err)
 	}
 	if err := cp.wait(ctx, frameDone); err != nil {
 		return false, err
@@ -318,16 +328,32 @@ func (cp *Capturer) captureFrame(ctx context.Context, t Toplevel, sess *extimage
 	case extimagecopycapture.FAILURE_REASON_BUFFER_CONSTRAINTS:
 		return true, nil
 	case extimagecopycapture.FAILURE_REASON_STOPPED:
-		if err := cp.l.Dispatch(); err != nil {
-			return false, err
-		}
-		if _, live := cp.l.handle(t.ID); !live {
-			return false, ErrGone
-		}
-		return false, ErrStopped
+		return false, cp.stoppedErr(t, ErrStopped)
 	default:
 		return false, ErrDenied
 	}
+}
+
+// stoppedErr applies the toplevel events received so far and returns ErrGone
+// when t is closed, else alive. A failure of that dispatch is returned
+// wrapped.
+func (cp *Capturer) stoppedErr(t Toplevel, alive error) error {
+	if err := cp.l.Dispatch(); err != nil {
+		return step("apply toplevel events", err)
+	}
+	if _, live := cp.l.handle(t.ID); !live {
+		return ErrGone
+	}
+	return alive
+}
+
+// step adds the failing step to a transport or binding error. The cause stays
+// reachable with errors.Is and errors.As.
+func step(what string, err error) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("capture: %s: %w", what, err)
 }
 
 func firstErr(a, b error) error {

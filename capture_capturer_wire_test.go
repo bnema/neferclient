@@ -3,6 +3,7 @@ package neferclient_test
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"runtime"
 	"sync"
@@ -591,4 +592,26 @@ func TestNewCapturerDestroysManagersOnBindFailure(t *testing.T) {
 	src, mgr := srv.waitBound(srcMgrGlobal), srv.waitBound(copyMgrGlobal)
 	// destroy is opcode 1 on the source manager and 2 on the copy capture manager.
 	eventually(t, func() bool { return cs.count(src.id, 1) == 1 && cs.count(mgr.id, 2) == 1 }, "manager destroy requests")
+}
+
+func TestCaptureSessionStoppedAfterClosedIsGone(t *testing.T) {
+	e := newCapEnv(t, 2, 2, fmtARGB)
+	e.cs.setSession(func(session uint32, _ int) {
+		e.cs.srv.write(frame(handleOne, opHClosed, nil)) // the toplevel went away: its session stops
+		e.cs.srv.write(frame(session, 5, nil))
+	})
+	var f capture.Frame
+	require.ErrorIs(t, e.cp.Capture(capCtx(t), e.tl, &f), capture.ErrGone)
+	requireCleanedUp(t, e, 0)
+}
+
+func TestCaptureWrapsTransportErrors(t *testing.T) {
+	e := newCapEnv(t, 2, 2, fmtARGB)
+	require.NoError(t, e.c.Close())
+	var f capture.Frame
+	err := e.cp.Capture(capCtx(t), e.tl, &f)
+	require.Error(t, err)
+	require.ErrorContains(t, err, "capture: ")
+	require.NotErrorIs(t, err, capture.ErrDenied)
+	require.NotNil(t, errors.Unwrap(err), "the cause stays reachable")
 }

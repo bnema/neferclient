@@ -2,6 +2,7 @@ package capture_test
 
 import (
 	"context"
+	"errors"
 	"os"
 	"testing"
 	"time"
@@ -301,7 +302,7 @@ func TestHeadlessCaptureCancel(t *testing.T) {
 		cancel()
 		if err != nil {
 			require.Condition(t, func() bool {
-				return err == context.Canceled || err == capture.ErrDenied
+				return errors.Is(err, context.Canceled) || errors.Is(err, capture.ErrDenied)
 			}, "unexpected error: %v", err)
 		}
 	}

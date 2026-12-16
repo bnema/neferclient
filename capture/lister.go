@@ -86,7 +86,8 @@ func (l *Lister) Changed() <-chan struct{} { return l.changed }
 
 // Toplevels returns the toplevels that announced themselves completely, in
 // announcement order. The slice is owned by the Lister: it is valid until the
-// next [Lister.Dispatch] and must not be modified.
+// next [Lister.Dispatch] and must not be modified. [Capturer.Capture] calls
+// Dispatch, so copy the Toplevel values you keep before capturing.
 func (l *Lister) Toplevels() []Toplevel { return l.view }
 
 // Pending returns the number of parked events waiting for [Lister.Dispatch].
