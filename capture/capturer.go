@@ -179,23 +179,25 @@ func sessionDone(s *capState) bool { return (s.done && !s.inBatch) || s.stopped 
 func frameDone(s *capState) bool   { return s.ready || s.failed }
 
 // wait blocks until cond holds, dispatching the connection's events and
-// checking ctx in between.
-func (cp *Capturer) wait(ctx context.Context, cond func(*capState) bool) error {
+// checking ctx in between. It returns the state copied under the same lock
+// that saw cond true: the reader may start a new batch right after.
+func (cp *Capturer) wait(ctx context.Context, cond func(*capState) bool) (capState, error) {
 	for {
 		cp.mu.Lock()
 		ok := cond(&cp.st)
+		st := cp.st // taken under the lock that saw cond true
 		cp.mu.Unlock()
 		if ok {
-			return nil
+			return st, nil
 		}
 		select {
 		case <-cp.signal:
 		case <-cp.c.Wake():
 			if err := cp.c.Dispatch(cp.h); err != nil {
-				return step("dispatch", err)
+				return capState{}, step("dispatch", err)
 			}
 		case <-ctx.Done():
-			return ctx.Err()
+			return capState{}, ctx.Err()
 		}
 	}
 }
@@ -255,12 +257,10 @@ func (cp *Capturer) Capture(ctx context.Context, t Toplevel, dst *Frame) (err er
 	// done: it uses the latest stored batch (and only waits for one that is
 	// still arriving). One retry, then give up.
 	for attempt := 0; ; attempt++ {
-		if err := cp.wait(ctx, sessionDone); err != nil {
+		st, err := cp.wait(ctx, sessionDone)
+		if err != nil {
 			return err
 		}
-		cp.mu.Lock()
-		st := cp.st
-		cp.mu.Unlock()
 		if st.stopped || !st.gotSize {
 			// The compositor stops a session of a toplevel that went away as
 			// well as one it refuses: tell them apart by the toplevel's
@@ -313,12 +313,11 @@ func (cp *Capturer) captureFrame(ctx context.Context, t Toplevel, sess *extimage
 	if err := fr.Capture(); err != nil {
 		return false, step("capture", err)
 	}
-	if err := cp.wait(ctx, frameDone); err != nil {
+	st, err := cp.wait(ctx, frameDone)
+	if err != nil {
 		return false, err
 	}
-	cp.mu.Lock()
-	failed, reason := cp.st.failed, cp.st.reason
-	cp.mu.Unlock()
+	failed, reason := st.failed, st.reason
 	if !failed {
 		dst.Resize(cp.buf.width, cp.buf.height, cp.buf.stride(), cp.buf.format)
 		copy(dst.Pix, cp.buf.data)

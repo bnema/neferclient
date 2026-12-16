@@ -614,3 +614,16 @@ func TestCaptureWrapsTransportErrors(t *testing.T) {
 	require.NotErrorIs(t, err, capture.ErrDenied)
 	require.NotNil(t, errors.Unwrap(err), "the cause stays reachable")
 }
+
+// A constraints batch that starts right after the first done (NeferWL resends
+// them on resize) must not turn the capture into ErrUnsupported.
+func TestCaptureSecondBatchAfterDone(t *testing.T) {
+	e := newCapEnv(t, 4, 4, fmtARGB)
+	e.cs.setSession(func(session uint32, _ int) {
+		e.cs.sendConstraints(session)
+		e.cs.sendConstraints(session) // a second batch right after the first done
+	})
+	var f capture.Frame
+	require.NoError(t, e.cp.Capture(capCtx(t), e.tl, &f))
+	require.Len(t, f.Pix, 64)
+}
