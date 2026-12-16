@@ -68,7 +68,11 @@ type Capturer struct {
 
 // sessState is the state and the handlers of one capture. Two are
 // preallocated and alternate, so a late event of the previous session cannot
-// write into the state of the current one.
+// write into the state of the current one. The reader handles events in wire
+// order, so a capture that sees one of its own events has passed every late
+// event of the capture before it; only a capture aborted before its first
+// event leaves a narrow window in which a stale event of capture N can reach
+// capture N+2.
 type sessState struct {
 	cp *Capturer
 	st capState
