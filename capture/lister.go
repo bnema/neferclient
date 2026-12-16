@@ -213,3 +213,13 @@ func (l *Lister) Close() error {
 	}
 	return err
 }
+
+// handle returns the live proxy of the toplevel with the given ID. Owner
+// goroutine only; it reflects the events applied by the last Dispatch.
+func (l *Lister) handle(id uint32) (*extforeigntoplevellist.ExtForeignToplevelHandle, bool) {
+	i := l.find(id)
+	if i < 0 || !l.entries[i].live {
+		return nil, false
+	}
+	return l.entries[i].handle, true
+}

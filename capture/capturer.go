@@ -1,0 +1,296 @@
+package capture
+
+import (
+	"context"
+	"errors"
+	"sync"
+
+	"bnema.dev/go-wayland-bindings/client/extimagecapturesource"
+	"bnema.dev/go-wayland-bindings/client/extimagecopycapture"
+	"bnema.dev/go-wayland-bindings/client/wayland"
+	"bnema.dev/neferclient"
+	"bnema.dev/wlturbo/wl"
+)
+
+// wl_shm formats a capture can use, in order of preference.
+const (
+	formatARGB8888 = wayland.FORMAT_ARGB8888
+	formatXRGB8888 = wayland.FORMAT_XRGB8888
+)
+
+// capState is what the reader goroutine reports to Capture. Handlers are
+// plain method values created once, so a capture allocates no closures; the
+// session and frame are destroyed before the next capture resets the state,
+// and wlturbo drops the late events of a destroyed object.
+type capState struct {
+	// session
+	gotSize bool
+	w, h    uint32
+	formats uint8 // bit 0: argb8888, bit 1: xrgb8888
+	done    bool
+	stopped bool
+
+	// frame
+	ready  bool
+	failed bool
+	reason uint32
+}
+
+// Capturer captures single frames of foreign toplevels into shm memory. Every
+// method runs on the connection's owner goroutine, like the Conn it was
+// created on.
+type Capturer struct {
+	c   *neferclient.Conn
+	l   *Lister
+	h   neferclient.Handler
+	src *extimagecapturesource.ExtForeignToplevelImageCaptureSourceManager
+	mgr *extimagecopycapture.ExtImageCopyCaptureManager
+	shm *wayland.Shm
+	buf shmBuffer
+
+	closed bool
+	signal chan struct{}
+
+	// Method values made once: a handler registration then adds no closure.
+	hBufferSize func(w, h uint32)
+	hShmFormat  func(f uint32)
+	hDone       func()
+	hStopped    func()
+	hReady      func()
+	hFailed     func(reason uint32)
+
+	mu sync.Mutex
+	st capState
+}
+
+// NewCapturer binds the toplevel capture source manager, the copy capture
+// manager and wl_shm on c. A missing global yields an error matching both
+// [ErrUnsupported] and [neferclient.CapabilityError]. l resolves the toplevels
+// to capture. h receives the notifications of the connection events that
+// Capture dispatches while it waits; nil discards them.
+func NewCapturer(c *neferclient.Conn, l *Lister, h neferclient.Handler) (*Capturer, error) {
+	cp := &Capturer{c: c, l: l, h: h, signal: make(chan struct{}, 1)}
+	cp.hBufferSize, cp.hShmFormat, cp.hDone = cp.onBufferSize, cp.onShmFormat, cp.onSessionDone
+	cp.hStopped, cp.hReady, cp.hFailed = cp.onStopped, cp.onReady, cp.onFailed
+	var err error
+	if cp.src, err = bindRequired(c, extimagecapturesource.ExtForeignToplevelImageCaptureSourceManagerInterface, 1,
+		extimagecapturesource.NewExtForeignToplevelImageCaptureSourceManager); err != nil {
+		return nil, err
+	}
+	if cp.mgr, err = bindRequired(c, extimagecopycapture.ExtImageCopyCaptureManagerInterface, 1,
+		extimagecopycapture.NewExtImageCopyCaptureManager); err != nil {
+		return nil, err
+	}
+	if cp.shm, err = bindRequired(c, wayland.ShmInterface, 1, wayland.NewShm); err != nil {
+		return nil, err
+	}
+	return cp, nil
+}
+
+func bindRequired[P wl.Proxy](c *neferclient.Conn, iface string, version uint32, newProxy func(*wl.Context) P) (P, error) {
+	p, _, err := c.Bind(iface, version, newProxy)
+	if err != nil {
+		var zero P
+		if errors.Is(err, neferclient.ErrGlobalNotFound) {
+			return zero, unsupported(&neferclient.CapabilityError{Name: iface, Cause: err})
+		}
+		return zero, err
+	}
+	return p, nil
+}
+
+// Close destroys the cached buffer and the bound managers.
+func (cp *Capturer) Close() error {
+	if cp.closed {
+		return nil
+	}
+	cp.closed = true
+	err := cp.buf.release()
+	for _, d := range []func() error{cp.src.Destroy, cp.mgr.Destroy, cp.shm.Release} {
+		if e := d(); e != nil && err == nil {
+			err = e
+		}
+	}
+	return err
+}
+
+func (cp *Capturer) notify() {
+	select {
+	case cp.signal <- struct{}{}:
+	default:
+	}
+}
+
+// update runs f on the shared state under the lock and wakes the waiter.
+func (cp *Capturer) update(f func(*capState)) {
+	cp.mu.Lock()
+	f(&cp.st)
+	cp.mu.Unlock()
+	cp.notify()
+}
+
+func (cp *Capturer) onBufferSize(w, h uint32) {
+	cp.update(func(s *capState) { s.gotSize, s.w, s.h = true, w, h })
+}
+
+func (cp *Capturer) onShmFormat(f uint32) {
+	cp.update(func(s *capState) {
+		if f <= formatXRGB8888 {
+			s.formats |= 1 << f
+		}
+	})
+}
+
+func (cp *Capturer) onSessionDone() { cp.update(func(s *capState) { s.done = true }) }
+func (cp *Capturer) onStopped()     { cp.update(func(s *capState) { s.stopped = true }) }
+func (cp *Capturer) onReady()       { cp.update(func(s *capState) { s.ready = true }) }
+func (cp *Capturer) onFailed(reason uint32) {
+	cp.update(func(s *capState) { s.failed, s.reason = true, reason })
+}
+
+func sessionDone(s *capState) bool { return s.done || s.stopped }
+func frameDone(s *capState) bool   { return s.ready || s.failed }
+
+// wait blocks until cond holds, dispatching the connection's events and
+// checking ctx in between.
+func (cp *Capturer) wait(ctx context.Context, cond func(*capState) bool) error {
+	for {
+		cp.mu.Lock()
+		ok := cond(&cp.st)
+		cp.mu.Unlock()
+		if ok {
+			return nil
+		}
+		select {
+		case <-cp.signal:
+		case <-cp.c.Wake():
+			if err := cp.c.Dispatch(cp.h); err != nil {
+				return err
+			}
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+// Capture copies one frame of t into dst, growing dst.Pix only when it is too
+// small. The toplevel is captured without the cursor and without any overlay.
+// It returns [ErrGone] for a closed or unknown toplevel without sending a
+// request, [ErrDenied] when the compositor refuses, [ErrUnsupported] when no
+// usable shm format is offered and ctx.Err() when ctx ends first. The source,
+// session and frame objects are destroyed on every path.
+func (cp *Capturer) Capture(ctx context.Context, t Toplevel, dst *Frame) (err error) {
+	if cp.closed {
+		return neferclient.ErrClosed
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := cp.l.Dispatch(); err != nil {
+		return err
+	}
+	handle, ok := cp.l.handle(t.ID)
+	if !ok {
+		return ErrGone
+	}
+	src, err := cp.src.CreateSource(handle)
+	if err != nil {
+		return err
+	}
+	defer func() { err = firstErr(err, src.Destroy()) }()
+
+	cp.mu.Lock()
+	cp.st = capState{}
+	cp.mu.Unlock()
+	sess := extimagecopycapture.NewExtImageCopyCaptureSession(cp.c.Context())
+	sess.OnBufferSize(cp.hBufferSize)
+	sess.OnShmFormat(cp.hShmFormat)
+	sess.OnDone(cp.hDone)
+	sess.OnStopped(cp.hStopped)
+	// Options 0: no cursor. The handlers are in place before the request, as
+	// the compositor's first events can arrive right after it.
+	if err := cp.c.Context().RequestArgs(wl.Request{Proxy: cp.mgr, Opcode: 0,
+		Name: "ext_image_copy_capture_manager_v1.create_session", Child: sess},
+		wl.ArgObject(sess), wl.ArgObject(src), wl.ArgUint(0)); err != nil {
+		return err
+	}
+	defer func() { err = firstErr(err, sess.Destroy()) }()
+
+	if err := cp.wait(ctx, sessionDone); err != nil {
+		return err
+	}
+	cp.mu.Lock()
+	st := cp.st
+	cp.mu.Unlock()
+	if st.stopped || !st.gotSize {
+		return ErrDenied
+	}
+	var format uint32
+	switch {
+	case st.formats&(1<<formatARGB8888) != 0:
+		format = formatARGB8888
+	case st.formats&(1<<formatXRGB8888) != 0:
+		format = formatXRGB8888
+	default:
+		return ErrUnsupported
+	}
+	if err := cp.buf.ensure(cp.shm, int(st.w), int(st.h), format); err != nil {
+		return err
+	}
+	return cp.captureFrame(ctx, t, sess, dst)
+}
+
+// captureFrame runs create_frame to ready or failed and copies the pixels.
+func (cp *Capturer) captureFrame(ctx context.Context, t Toplevel, sess *extimagecopycapture.ExtImageCopyCaptureSession, dst *Frame) (err error) {
+	cp.mu.Lock()
+	cp.st.ready, cp.st.failed = false, false
+	cp.mu.Unlock()
+	fr := extimagecopycapture.NewExtImageCopyCaptureFrame(cp.c.Context())
+	fr.OnReady(cp.hReady)
+	fr.OnFailed(cp.hFailed)
+	if err := cp.c.Context().RequestArgs(wl.Request{Proxy: sess, Opcode: 0,
+		Name: "ext_image_copy_capture_session_v1.create_frame", Child: fr}, wl.ArgObject(fr)); err != nil {
+		return err
+	}
+	defer func() { err = firstErr(err, fr.Destroy()) }()
+
+	if err := fr.AttachBuffer(cp.buf.buf); err != nil {
+		return err
+	}
+	if err := fr.DamageBuffer(0, 0, int32(cp.buf.width), int32(cp.buf.height)); err != nil {
+		return err
+	}
+	if err := fr.Capture(); err != nil {
+		return err
+	}
+	if err := cp.wait(ctx, frameDone); err != nil {
+		return err
+	}
+	cp.mu.Lock()
+	failed, reason := cp.st.failed, cp.st.reason
+	cp.mu.Unlock()
+	if !failed {
+		dst.Resize(cp.buf.width, cp.buf.height, cp.buf.stride(), cp.buf.format)
+		copy(dst.Pix, cp.buf.data)
+		return nil
+	}
+	switch reason {
+	case extimagecopycapture.FAILURE_REASON_STOPPED:
+		if err := cp.l.Dispatch(); err != nil {
+			return err
+		}
+		if _, live := cp.l.handle(t.ID); !live {
+			return ErrGone
+		}
+		return ErrStopped
+	default:
+		return ErrDenied
+	}
+}
+
+func firstErr(a, b error) error {
+	if a != nil {
+		return a
+	}
+	return b
+}
