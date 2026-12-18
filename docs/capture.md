@@ -27,9 +27,9 @@ Evidence: `internal/adapters/control/control.go` (ops `do`, `inject`, `shot`; `t
 
 ## Authorization
 
-NeferWL decides in one place whether a client may capture: the session is not locked, the client is not sandboxed, and the executable behind the connection is listed in `/etc/neferwl/capture-allow` (a `*` line allows everyone; an invalid file allows nobody). The check is made for the session and again per frame.
+NeferWL allows capture only when the session is unlocked, the client is not sandboxed, and the executable behind the connection holds `capture` in `/etc/neferwl/permissions`. NeferWL checks at session creation and again per frame. Listing toplevels requires `windows`. An invalid permissions file denies everyone.
 
-The program that calls `Capture` must therefore be listed there. **NeferVox must be added to that file** to capture. Without it, `Capture` returns `ErrDenied`.
+Without a `capture` grant, `Capture` returns `ErrDenied`. See [NeferWL permissions](https://git.bnema.dev/neferwl/src/branch/main/docs/permissions.md) for grant management.
 
 ## Usage
 
@@ -139,12 +139,16 @@ NEFERCLIENT_HEADLESS=$(which neferwl) go test -run Headless ./capture
 
 They map a toplevel filled with colour A and a layer-shell overlay filled with colour B over it, then check:
 
-- **denial**: the test binary is not in `/etc/neferwl/capture-allow`, so `Capture` returns `ErrDenied`;
+- **denial**: the test binary lacks `capture` in `/etc/neferwl/permissions`, so `Capture` returns `ErrDenied`;
 - **wrong target**: capturing a closed toplevel returns `ErrGone`;
 - **cancellation**: cancelling the context leaves the compositor healthy and the connection usable.
 
-The positive case, which checks that the frame holds only colour A and none of the overlay, is skipped by default. NeferWL reads the fixed `/etc/neferwl/capture-allow` and has no flag to change the path, so the test binary is only allowed to capture with a `*` line in that file. Run it **only in a throwaway VM or container**, never on a machine whose allowlist matters:
+The positive case checks that the frame holds only colour A and none of the overlay. It is skipped by default and requires `capture,windows` for the test binary. Run it **only in a throwaway VM or container**. Build the binary at a fixed absolute path, grant it access for one hour, then run that same binary:
 
 ```sh
-NEFERCLIENT_CAPTURE_ALLOWED=1 NEFERCLIENT_HEADLESS=$(which neferwl) go test -run HeadlessCaptureWithoutOverlay -v ./capture
+test_binary="$PWD/capture.test"
+go test -c -o "$test_binary" ./capture
+sudo neferwl permission add --for 1h -- "$test_binary" capture,windows
+NEFERCLIENT_CAPTURE_ALLOWED=1 NEFERCLIENT_HEADLESS=$(command -v neferwl) \
+  "$test_binary" -test.run '^TestHeadlessCaptureWithoutOverlay$' -test.v
 ```

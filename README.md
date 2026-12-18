@@ -91,7 +91,7 @@ Run them against a compositor with `cd examples && go run ./layer`. `make exampl
 
 ### Toplevel and output capture
 
-The `capture` package lists foreign toplevels and captures a single window without overlays via `capture.NewCapturer`, or a whole output by registry global via `capture.NewOutputCapturer`. Both copy into reusable shm frames without the cursor. The capturing program must be listed in `/etc/neferwl/capture-allow`. See [docs/capture.md](docs/capture.md).
+The `capture` package lists foreign toplevels and captures a single window without overlays via `capture.NewCapturer`, or a whole output by registry global via `capture.NewOutputCapturer`. Both copy into reusable shm frames without the cursor. On the NeferWL desktop and in persistent headless sessions, capture requires an unlocked session, an unsandboxed client, and a `capture` grant for its executable in `/etc/neferwl/permissions`; listing toplevels requires `windows`. See [docs/capture.md](docs/capture.md).
 
 ## License
 
