@@ -1,5 +1,5 @@
-// Package capture lists foreign toplevels and captures one of them, without
-// overlays, into a caller-owned shm frame.
+// Package capture lists foreign toplevels and captures individual toplevels
+// (without overlays) or whole outputs into caller-owned shm frames.
 //
 // Authorization is the compositor's job: the package holds no allowlist or
 // session policy and reports a refusal as [ErrDenied]. Like the rest of

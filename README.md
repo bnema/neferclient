@@ -89,9 +89,9 @@ func (h *handler) PopupDone(id neferclient.SurfaceID) {
 
 Run them against a compositor with `cd examples && go run ./layer`. `make examples-check` builds, vets and lints them; the headless test needs a NeferWL binary: `cd examples && NEFERCLIENT_HEADLESS=/usr/sbin/neferwl go test -run Headless ./...`.
 
-### Toplevel capture
+### Toplevel and output capture
 
-The `capture` package lists foreign toplevels and captures one into a reusable shm frame, without overlays drawn over it. The capturing program must be listed in `/etc/neferwl/capture-allow`. See [docs/capture.md](docs/capture.md).
+The `capture` package lists foreign toplevels and captures one into a reusable shm frame, without overlays drawn over it. It also captures whole outputs without the cursor via `capture.OutputCapturer`. The capturing program must be listed in `/etc/neferwl/capture-allow`. See [docs/capture.md](docs/capture.md).
 
 ## License
 

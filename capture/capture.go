@@ -14,7 +14,7 @@ var (
 	// ErrDenied reports a refused session or a frame that failed for an
 	// unknown reason while the source was still valid.
 	ErrDenied = errors.New("capture: denied")
-	// ErrGone reports a closed toplevel or a stale handle.
+	// ErrGone reports a closed or unknown toplevel, or an unavailable output.
 	ErrGone = errors.New("capture: toplevel gone")
 	// ErrStopped reports a capture session the compositor stopped.
 	ErrStopped = errors.New("capture: session stopped")

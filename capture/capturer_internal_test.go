@@ -10,7 +10,7 @@ import (
 // previous session's state directly: they must change nothing and queue no
 // wake-up.
 func TestLateEventsOfPreviousSessionDoNotTouchCurrent(t *testing.T) {
-	cp := &Capturer{signal: make(chan struct{}, 1)}
+	cp := &copySession{signal: make(chan struct{}, 1)}
 	cp.sess = [2]*sessState{newSessState(cp), newSessState(cp)}
 	old, cur := cp.sess[0], cp.sess[1]
 	cp.cur = cur

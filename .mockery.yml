@@ -48,3 +48,4 @@ packages:
       filename: '{{.InterfaceName | snakecase}}_mock_test.go'
     interfaces:
       toplevelList:
+      outputSourceManager:

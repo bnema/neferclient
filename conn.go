@@ -514,6 +514,17 @@ func (c *Conn) Outputs() []Output {
 	return c.view
 }
 
+// OutputProxy returns the connection-owned wl_output for global, or nil if
+// the output is unknown or its first wl_output.done has not been applied.
+// Call on the owner goroutine only. Do not release the proxy or use it after
+// the output is removed or the connection is closed.
+func (c *Conn) OutputProxy(global uint32) *wayland.Output {
+	if o := c.entry(global); o != nil && o.done && !c.closed {
+		return o.proxy
+	}
+	return nil
+}
+
 // Roundtrip sends wl_display.sync and dispatches until it returns. The reader
 // is paused meanwhile; when Roundtrip returns, every event handled before the
 // sync reply is queued for [Conn.Dispatch] (up to the ring capacity; the rest
