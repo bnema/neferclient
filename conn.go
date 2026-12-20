@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"bnema.dev/go-wayland-bindings/client/wayland"
+	"bnema.dev/go-wayland-bindings/client/xdgoutput"
 	"bnema.dev/wlturbo"
 	"bnema.dev/wlturbo/wl"
 	"golang.org/x/sys/unix"
@@ -20,6 +21,9 @@ const dialTimeout = 5 * time.Second
 
 // maxOutputVersion is the wl_output version bound: 4 adds names.
 const maxOutputVersion = 4
+
+// Version 3 synchronizes logical size with wl_output.done.
+const maxXdgOutputVersion = 3
 
 var (
 	// ErrClosed is returned by calls on a closed Conn.
@@ -38,19 +42,25 @@ type Output struct {
 	Name          string // wl_output.name, empty before version 4
 	Scale         int32  // integer scale, 1 until announced
 	Width, Height int32  // current mode in physical pixels
+	// LogicalWidth and LogicalHeight are the size in compositor coordinates.
+	// Without a reported logical size they are the mode size divided by Scale,
+	// rounded down to at least 1 per dimension when a mode is known.
+	LogicalWidth, LogicalHeight int32
 }
 
 // outputEntry holds the owner-side state of one bound wl_output. Properties
 // accumulate in the pending fields and become visible at wl_output.done.
 type outputEntry struct {
 	proxy *wayland.Output
+	xdg   *xdgoutput.ZxdgOutput
 	done  bool // first wl_output.done applied; the output is public
 	pub   Output
 
-	nameBuf       [maxNameLen]byte
-	nameLen       int
-	scale         int32
-	width, height int32
+	nameBuf                     [maxNameLen]byte
+	nameLen                     int
+	scale                       int32
+	width, height               int32
+	logicalWidth, logicalHeight int32
 }
 
 // Conn is one Wayland connection. Two goroutines run beside the owner: the
@@ -73,8 +83,9 @@ type Conn struct {
 	epollDone  chan struct{}
 	watched    map[int32]uint64 // fd -> caller id
 
-	outputs []*outputEntry // sorted by Global
-	view    []Output       // reused by Outputs
+	outputs          []*outputEntry // sorted by Global
+	view             []Output       // reused by Outputs
+	xdgOutputManager *xdgoutput.ZxdgOutputManager
 
 	g        globals // lazily bound protocol globals, owner only
 	surfaces map[SurfaceID]*Surface
@@ -177,6 +188,10 @@ func connectConn(ctx context.Context, sock net.Conn) (res *Conn, err error) {
 	reg := display.Registry()
 	reg.AddHandler(wayland.OutputInterface, func(_ *wl.Registry, name, version uint32) {
 		e := event{kind: evGlobal, global: name, version: version}
+		c.q.post(&e)
+	})
+	reg.AddHandler(xdgoutput.ZxdgOutputManagerInterface, func(_ *wl.Registry, name, version uint32) {
+		e := event{kind: evXdgOutputManager, global: name, version: version}
 		c.q.post(&e)
 	})
 	reg.AddGlobalRemoveHandler(removeHook{c.q})
@@ -375,6 +390,10 @@ func (c *Conn) apply(ev *event, h Handler) {
 		if err := c.bindOutput(ev.global, ev.version); err != nil {
 			h.Error(err)
 		}
+	case evXdgOutputManager:
+		if err := c.bindXdgOutputManager(ev.global, ev.version); err != nil {
+			h.Error(err)
+		}
 	case evGlobalRemove:
 		c.removeOutput(ev.global, h)
 		c.seatGlobalRemoved(ev.global, h)
@@ -389,6 +408,10 @@ func (c *Conn) apply(ev *event, h Handler) {
 	case evOutputMode:
 		if o := c.entry(ev.global); o != nil && ev.flags&1 != 0 { // current mode
 			o.width, o.height = ev.a, ev.b
+		}
+	case evOutputLogicalSize:
+		if o := c.entry(ev.global); o != nil && ev.a > 0 && ev.b > 0 {
+			o.logicalWidth, o.logicalHeight = ev.a, ev.b
 		}
 	case evOutputDone:
 		if o := c.entry(ev.global); o != nil {
@@ -470,6 +493,46 @@ func (c *Conn) bindOutput(global, version uint32) error {
 	for ; i > 0 && c.outputs[i-1].pub.Global > global; i-- {
 		c.outputs[i], c.outputs[i-1] = c.outputs[i-1], c.outputs[i]
 	}
+	return c.bindXdgOutput(o)
+}
+
+func (c *Conn) bindXdgOutputManager(global, version uint32) error {
+	if c.xdgOutputManager != nil {
+		return nil
+	}
+	mgr := xdgoutput.NewZxdgOutputManager(c.wlctx)
+	if err := c.display.Registry().Bind(global, xdgoutput.ZxdgOutputManagerInterface, min(version, maxXdgOutputVersion), mgr); err != nil {
+		c.wlctx.Unregister(mgr)
+		return fmt.Errorf("neferclient: bind zxdg_output_manager_v1: %w", err)
+	}
+	c.xdgOutputManager = mgr
+	var first error
+	for _, o := range c.outputs {
+		if err := c.bindXdgOutput(o); err != nil && first == nil {
+			first = err
+		}
+	}
+	return first
+}
+
+func (c *Conn) bindXdgOutput(o *outputEntry) error {
+	if c.xdgOutputManager == nil || o.xdg != nil {
+		return nil
+	}
+	// GetXdgOutput sends the request before returning its child. Park the
+	// reader so the initial logical_size cannot race handler registration.
+	c.pause()
+	defer c.resume()
+	xdg, err := c.xdgOutputManager.GetXdgOutput(o.proxy)
+	if err != nil {
+		return fmt.Errorf("neferclient: get xdg output %d: %w", o.pub.Global, err)
+	}
+	q, global := c.q, o.pub.Global
+	xdg.OnLogicalSize(func(w, h int32) {
+		e := event{kind: evOutputLogicalSize, global: global, a: w, b: h}
+		q.post(&e)
+	})
+	o.xdg = xdg
 	return nil
 }
 
@@ -478,6 +541,11 @@ func (c *Conn) commitOutput(o *outputEntry, h Handler) {
 		o.pub.Name = string(o.nameBuf[:o.nameLen])
 	}
 	o.pub.Scale, o.pub.Width, o.pub.Height = o.scale, o.width, o.height
+	o.pub.LogicalWidth, o.pub.LogicalHeight = o.logicalWidth, o.logicalHeight
+	if o.logicalWidth == 0 && o.width > 0 && o.height > 0 {
+		o.pub.LogicalWidth = max(1, o.width/o.scale)
+		o.pub.LogicalHeight = max(1, o.height/o.scale)
+	}
 	if !o.done {
 		o.done = true
 		if c.ready {
@@ -490,6 +558,11 @@ func (c *Conn) removeOutput(global uint32, h Handler) {
 	for i, o := range c.outputs {
 		if o.pub.Global != global {
 			continue
+		}
+		if o.xdg != nil {
+			if err := o.xdg.Destroy(); err != nil {
+				c.wlctx.Unregister(o.xdg)
+			}
 		}
 		if err := o.proxy.Release(); err != nil {
 			c.wlctx.Unregister(o.proxy) // version 1 and 2 have no release
@@ -609,16 +682,24 @@ func (c *Conn) armFDTag(fd, op int, events, tag uint32) error {
 	return nil
 }
 
-// Close closes the connection and stops both goroutines. It never requests an
-// unlock or any other protocol shutdown; those are explicit calls. It is safe
-// to call more than once.
+// Close destroys the logical output manager, closes the connection and stops
+// both goroutines. It does not unlock the session. It is safe to call more
+// than once.
 func (c *Conn) Close() error {
 	if c == nil || c.closed {
 		return nil
 	}
 	c.closed = true
 	c.q.stop()
-	err := c.display.Close()
+	var err error
+	if c.xdgOutputManager != nil {
+		// Bound the final write even if the compositor has stopped reading.
+		_ = c.sock.SetWriteDeadline(time.Now().Add(dialTimeout))
+		err = c.xdgOutputManager.Destroy()
+	}
+	if closeErr := c.display.Close(); err == nil {
+		err = closeErr
+	}
 	if c.readerStarted {
 		<-c.readerDone
 	}

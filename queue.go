@@ -14,13 +14,15 @@ const (
 type eventKind uint8
 
 const (
-	evGlobal       eventKind = iota + 1 // registry global (wl_output only): global, version
-	evGlobalRemove                      // registry global_remove: global
-	evOutputName                        // name, global
-	evOutputScale                       // a = factor, global
-	evOutputMode                        // flags, a = width, b = height, global
-	evOutputDone                        // global
-	evFDReady                           // fd, id = tag (epoll data)
+	evGlobal            eventKind = iota + 1 // registry global (wl_output only): global, version
+	evXdgOutputManager                       // registry global (zxdg_output_manager_v1): global, version
+	evGlobalRemove                           // registry global_remove: global
+	evOutputName                             // name, global
+	evOutputScale                            // a = factor, global
+	evOutputMode                             // flags, a = width, b = height, global
+	evOutputLogicalSize                      // a = width, b = height, global
+	evOutputDone                             // global
+	evFDReady                                // fd, id = tag (epoll data)
 
 	// Surface events. id is the wl_surface object id (SurfaceID).
 	evPing               // serial (xdg_wm_base)

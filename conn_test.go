@@ -55,8 +55,8 @@ func TestConnectInitialOutputs(t *testing.T) {
 		[]wireGlobal{{1, "wl_seat", 9}, {7, outputIface, 4}, {9, outputIface, 2}},
 		map[uint32]outputSpec{7: {"DP-1", 2, 1920, 1080}, 9: {"ignored-before-v4", 1, 800, 600}})
 	assert.Equal(t, []neferclient.Output{
-		{Global: 7, Name: "DP-1", Scale: 2, Width: 1920, Height: 1080},
-		{Global: 9, Name: "", Scale: 1, Width: 800, Height: 600},
+		{Global: 7, Name: "DP-1", Scale: 2, Width: 1920, Height: 1080, LogicalWidth: 960, LogicalHeight: 540},
+		{Global: 9, Name: "", Scale: 1, Width: 800, Height: 600, LogicalWidth: 800, LogicalHeight: 600},
 	}, c.Outputs())
 	assert.Equal(t, uint32(4), srv.waitBound(7).version, "bound at min(announced, 4)")
 	assert.Equal(t, uint32(2), srv.waitBound(9).version)
@@ -95,7 +95,7 @@ func TestHotplug(t *testing.T) {
 	h.EXPECT().OutputAdded(mock.Anything).Run(func(out *neferclient.Output) { added = append(added, *out) }).Once()
 	srv.announce(wireGlobal{11, outputIface, 4})
 	dispatchUntil(t, c, h, func() bool { return len(added) == 1 })
-	assert.Equal(t, neferclient.Output{Global: 11, Name: "HDMI-A-1", Scale: 2, Width: 3840, Height: 2160}, added[0])
+	assert.Equal(t, neferclient.Output{Global: 11, Name: "HDMI-A-1", Scale: 2, Width: 3840, Height: 2160, LogicalWidth: 1920, LogicalHeight: 1080}, added[0])
 	require.Len(t, c.Outputs(), 2)
 
 	h.EXPECT().OutputRemoved(uint32(7)).Once()
