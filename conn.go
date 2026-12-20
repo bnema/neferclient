@@ -589,7 +589,9 @@ func (c *Conn) removeOutput(global uint32, h Handler) {
 		if o.pub.Global != global {
 			continue
 		}
-		_ = c.destroyXdgOutput(o)
+		if err := c.destroyXdgOutput(o); err != nil {
+			h.Error(err)
+		}
 		if err := o.proxy.Release(); err != nil {
 			c.wlctx.Unregister(o.proxy) // version 1 and 2 have no release
 		}
