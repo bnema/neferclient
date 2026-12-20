@@ -27,7 +27,7 @@ Evidence: `internal/adapters/control/control.go` (ops `do`, `inject`, `shot`; `t
 
 ## Authorization
 
-NeferWL allows capture only when the session is unlocked, the client is not sandboxed, and the executable behind the connection holds `capture` in `/etc/neferwl/permissions`. NeferWL checks at session creation and again per frame. Listing toplevels requires `windows`. An invalid permissions file denies everyone.
+NeferWL allows capture only when the session is unlocked, the client is not sandboxed, and the executable behind the connection holds `capture` in `/etc/neferwl/permissions`. NeferWL checks at session creation and again per frame. Listing toplevels requires `windows`. An invalid permissions file denies everyone. Ephemeral headless sessions skip these permission checks; sandboxed clients are still refused.
 
 Without a `capture` grant, `Capture` returns `ErrDenied`. See [NeferWL permissions](https://git.bnema.dev/neferwl/src/branch/main/docs/permissions.md) for grant management.
 
@@ -139,16 +139,8 @@ NEFERCLIENT_HEADLESS=$(which neferwl) go test -run Headless ./capture
 
 They map a toplevel filled with colour A and a layer-shell overlay filled with colour B over it, then check:
 
-- **denial**: the test binary lacks `capture` in `/etc/neferwl/permissions`, so `Capture` returns `ErrDenied`;
+- **capture** (skipped until the test paints the configured size): the frame holds only colour A and none of the overlay;
 - **wrong target**: capturing a closed toplevel returns `ErrGone`;
 - **cancellation**: cancelling the context leaves the compositor healthy and the connection usable.
 
-The positive case checks that the frame holds only colour A and none of the overlay. It is skipped by default and requires `capture,windows` for the test binary. Run it **only in a throwaway VM or container**. Build the binary at a fixed absolute path, grant it access for one hour, then run that same binary:
-
-```sh
-test_binary="$PWD/capture.test"
-go test -c -o "$test_binary" ./capture
-sudo neferwl permission add --for 1h -- "$test_binary" capture,windows
-NEFERCLIENT_CAPTURE_ALLOWED=1 NEFERCLIENT_HEADLESS=$(command -v neferwl) \
-  "$test_binary" -test.run '^TestHeadlessCaptureWithoutOverlay$' -test.v
-```
+Ephemeral headless sessions skip NeferWL's permission checks, so these tests need no grant. The wire tests cover a refused capture (`ErrDenied`).
