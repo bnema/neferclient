@@ -102,6 +102,7 @@ func TestLogicalOutputSize(t *testing.T) {
 			require.Equal(t, initial.id, receiveWire(t, ctx, destroys), "xdg_output.destroy precedes wl_output.release")
 			require.Equal(t, initial.output, receiveWire(t, ctx, destroys))
 			require.NoError(t, c.Close())
+			require.Equal(t, hotplug.id, receiveWire(t, ctx, destroys), "surviving child destroyed first")
 			require.Equal(t, srv.waitBound(managerGlobal).id, receiveWire(t, ctx, destroys), "manager destroy")
 		})
 	}
@@ -112,4 +113,46 @@ func TestLogicalOutputSizeFallback(t *testing.T) {
 	out := c.Outputs()[0]
 	require.Equal(t, int32(33), out.LogicalWidth)
 	require.Equal(t, int32(1), out.LogicalHeight)
+}
+
+func TestLegacyXdgOutputManagerIgnored(t *testing.T) {
+	c, srv := connectWire(t, []wireGlobal{{7, outputIface, 4}, {8, xdgoutput.ZxdgOutputManagerInterface, 2}},
+		map[uint32]outputSpec{7: {"DP-1", 3, 100, 2}})
+	srv.mu.Lock()
+	_, bound := srv.bound[8]
+	srv.mu.Unlock()
+	require.False(t, bound)
+	require.Equal(t, int32(33), c.Outputs()[0].LogicalWidth)
+	require.Equal(t, int32(1), c.Outputs()[0].LogicalHeight)
+}
+
+func TestXdgOutputManagerReplacement(t *testing.T) {
+	const oldGlobal, newGlobal, outputGlobal = 7, 8, 9
+	c, srv := connectWire(t, []wireGlobal{{oldGlobal, xdgoutput.ZxdgOutputManagerInterface, 3}},
+		map[uint32]outputSpec{outputGlobal: {"DP-1", 2, 100, 100}})
+	old := srv.waitBound(oldGlobal)
+	destroyed := make(chan uint32, 1)
+	srv.mu.Lock()
+	srv.hook = func(obj uint32, op uint16, body []byte) {
+		if obj == old.id && op == 0 && len(body) == 0 {
+			destroyed <- obj
+		}
+		srv.mu.Lock()
+		replacement := srv.bound[newGlobal]
+		srv.mu.Unlock()
+		if obj == replacement.id && op == 1 && len(body) == 8 {
+			srv.write(logicalSizeFrame(binary.LittleEndian.Uint32(body), 80, 60))
+			srv.write(frame(binary.LittleEndian.Uint32(body[4:]), 2, nil))
+		}
+	}
+	srv.mu.Unlock()
+	srv.remove(oldGlobal)
+	srv.announce(wireGlobal{newGlobal, xdgoutput.ZxdgOutputManagerInterface, 3})
+	srv.announce(wireGlobal{outputGlobal, outputIface, 4})
+	dispatchUntil(t, c, nil, func() bool {
+		out := c.Outputs()
+		return len(out) == 1 && out[0].LogicalWidth == 80
+	})
+	require.Equal(t, old.id, receiveWire(t, capCtx(t), destroyed))
+	require.Equal(t, int32(60), c.Outputs()[0].LogicalHeight)
 }

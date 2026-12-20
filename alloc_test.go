@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"bnema.dev/go-wayland-bindings/client/wayland"
+	"bnema.dev/go-wayland-bindings/client/xdgoutput"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 
@@ -47,14 +48,31 @@ func (h *countingHandler) Key(ev *neferclient.KeyEvent) {
 // included.
 func TestAllocDispatch(t *testing.T) {
 	skipUnderRace(t)
+	const managerGlobal = 8
 	c, srv := connectWire(t, []wireGlobal{{7, outputIface, 4}}, map[uint32]outputSpec{7: {"DP-1", 1, 100, 100}})
 	obj := srv.waitBound(7)
+	child := make(chan uint32, 1)
+	srv.mu.Lock()
+	srv.hook = func(id uint32, op uint16, body []byte) {
+		srv.mu.Lock()
+		mgr := srv.bound[managerGlobal]
+		srv.mu.Unlock()
+		if id == mgr.id && op == 1 && len(body) == 8 {
+			child <- binary.LittleEndian.Uint32(body)
+		}
+	}
+	srv.mu.Unlock()
+	srv.announce(wireGlobal{managerGlobal, xdgoutput.ZxdgOutputManagerInterface, 3})
+	require.NoError(t, c.Roundtrip())
+	require.NoError(t, c.Dispatch(nil))
+	xdgID := receiveWire(t, capCtx(t), child)
 
 	const scaleEvents = 200
 	var batch []byte
 	for i := range scaleEvents {
 		batch = append(batch, frame(obj.id, 3, appendU32(nil, uint32(1+i%2)))...)
 	}
+	batch = append(batch, logicalSizeFrame(xdgID, 80, 60)...)
 	batch = append(batch, frame(obj.id, 2, nil)...) // wl_output.done: commitOutput runs
 	efd, err := unix.Eventfd(0, unix.EFD_CLOEXEC|unix.EFD_NONBLOCK)
 	require.NoError(t, err)
@@ -69,7 +87,7 @@ func TestAllocDispatch(t *testing.T) {
 			t.Fatal(err)
 		}
 		_, _ = unix.Write(efd, one[:])
-		for c.QueueLen() < scaleEvents+2 {
+		for c.QueueLen() < scaleEvents+3 {
 			runtime.Gosched()
 		}
 		_, _ = unix.Read(efd, drain[:])
@@ -80,9 +98,10 @@ func TestAllocDispatch(t *testing.T) {
 	step() // warm-up beyond AllocsPerRun's own: grow pools and buffers
 	step()
 	allocs := testing.AllocsPerRun(50, step)
-	t.Logf("allocs per Dispatch of %d events: %v", scaleEvents+2, allocs)
+	t.Logf("allocs per Dispatch of %d events: %v", scaleEvents+3, allocs)
 	require.Zero(t, allocs)
 	require.Positive(t, h.fdReady)
+	require.Equal(t, int32(80), c.Outputs()[0].LogicalWidth)
 	require.Zero(t, h.errs)
 }
 

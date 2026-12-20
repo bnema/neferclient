@@ -22,7 +22,7 @@ const dialTimeout = 5 * time.Second
 // maxOutputVersion is the wl_output version bound: 4 adds names.
 const maxOutputVersion = 4
 
-// Version 3 synchronizes logical size with wl_output.done.
+// Bind only version 3, which synchronizes logical size with wl_output.done.
 const maxXdgOutputVersion = 3
 
 var (
@@ -43,7 +43,7 @@ type Output struct {
 	Scale         int32  // integer scale, 1 until announced
 	Width, Height int32  // current mode in physical pixels
 	// LogicalWidth and LogicalHeight are the size in compositor coordinates.
-	// Without a reported logical size they are the mode size divided by Scale,
+	// Without a size reported by xdg-output v3 they are the mode size divided by Scale,
 	// rounded down to at least 1 per dimension when a mode is known.
 	LogicalWidth, LogicalHeight int32
 }
@@ -86,6 +86,7 @@ type Conn struct {
 	outputs          []*outputEntry // sorted by Global
 	view             []Output       // reused by Outputs
 	xdgOutputManager *xdgoutput.ZxdgOutputManager
+	xdgOutputGlobal  uint32
 
 	g        globals // lazily bound protocol globals, owner only
 	surfaces map[SurfaceID]*Surface
@@ -395,6 +396,11 @@ func (c *Conn) apply(ev *event, h Handler) {
 			h.Error(err)
 		}
 	case evGlobalRemove:
+		if c.xdgOutputManager != nil && ev.global == c.xdgOutputGlobal {
+			if err := c.destroyXdgOutputManager(); err != nil {
+				h.Error(err)
+			}
+		}
 		c.removeOutput(ev.global, h)
 		c.seatGlobalRemoved(ev.global, h)
 	case evOutputName:
@@ -497,15 +503,15 @@ func (c *Conn) bindOutput(global, version uint32) error {
 }
 
 func (c *Conn) bindXdgOutputManager(global, version uint32) error {
-	if c.xdgOutputManager != nil {
+	if version < maxXdgOutputVersion || c.xdgOutputManager != nil {
 		return nil
 	}
 	mgr := xdgoutput.NewZxdgOutputManager(c.wlctx)
-	if err := c.display.Registry().Bind(global, xdgoutput.ZxdgOutputManagerInterface, min(version, maxXdgOutputVersion), mgr); err != nil {
+	if err := c.display.Registry().Bind(global, xdgoutput.ZxdgOutputManagerInterface, maxXdgOutputVersion, mgr); err != nil {
 		c.wlctx.Unregister(mgr)
 		return fmt.Errorf("neferclient: bind zxdg_output_manager_v1: %w", err)
 	}
-	c.xdgOutputManager = mgr
+	c.xdgOutputManager, c.xdgOutputGlobal = mgr, global
 	var first error
 	for _, o := range c.outputs {
 		if err := c.bindXdgOutput(o); err != nil && first == nil {
@@ -554,16 +560,36 @@ func (c *Conn) commitOutput(o *outputEntry, h Handler) {
 	}
 }
 
+// Destroying the manager does not affect its existing children.
+func (c *Conn) destroyXdgOutputManager() error {
+	mgr := c.xdgOutputManager
+	c.xdgOutputManager, c.xdgOutputGlobal = nil, 0
+	if err := mgr.Destroy(); err != nil {
+		c.wlctx.Unregister(mgr)
+		return fmt.Errorf("neferclient: destroy xdg output manager: %w", err)
+	}
+	return nil
+}
+
+func (c *Conn) destroyXdgOutput(o *outputEntry) error {
+	if o.xdg == nil {
+		return nil
+	}
+	xdg := o.xdg
+	o.xdg = nil
+	if err := xdg.Destroy(); err != nil {
+		c.wlctx.Unregister(xdg)
+		return fmt.Errorf("neferclient: destroy xdg output %d: %w", o.pub.Global, err)
+	}
+	return nil
+}
+
 func (c *Conn) removeOutput(global uint32, h Handler) {
 	for i, o := range c.outputs {
 		if o.pub.Global != global {
 			continue
 		}
-		if o.xdg != nil {
-			if err := o.xdg.Destroy(); err != nil {
-				c.wlctx.Unregister(o.xdg)
-			}
-		}
+		_ = c.destroyXdgOutput(o)
 		if err := o.proxy.Release(); err != nil {
 			c.wlctx.Unregister(o.proxy) // version 1 and 2 have no release
 		}
@@ -682,7 +708,7 @@ func (c *Conn) armFDTag(fd, op int, events, tag uint32) error {
 	return nil
 }
 
-// Close destroys the logical output manager, closes the connection and stops
+// Close destroys the logical output objects, closes the connection and stops
 // both goroutines. It does not unlock the session. It is safe to call more
 // than once.
 func (c *Conn) Close() error {
@@ -692,10 +718,17 @@ func (c *Conn) Close() error {
 	c.closed = true
 	c.q.stop()
 	var err error
+	// Bound the final writes even if the compositor has stopped reading.
+	_ = c.sock.SetWriteDeadline(time.Now().Add(dialTimeout))
+	for _, o := range c.outputs {
+		if e := c.destroyXdgOutput(o); err == nil {
+			err = e
+		}
+	}
 	if c.xdgOutputManager != nil {
-		// Bound the final write even if the compositor has stopped reading.
-		_ = c.sock.SetWriteDeadline(time.Now().Add(dialTimeout))
-		err = c.xdgOutputManager.Destroy()
+		if e := c.destroyXdgOutputManager(); err == nil {
+			err = e
+		}
 	}
 	if closeErr := c.display.Close(); err == nil {
 		err = closeErr
