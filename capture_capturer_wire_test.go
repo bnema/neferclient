@@ -39,16 +39,17 @@ type reqKey struct {
 // wireServer hook: it answers create_session with the constraints, and
 // capture with a pixel pattern written into the client's shm memory.
 type captureServer struct {
-	srv                  *wireServer
-	srcMgr, copyMgr, shm boundObject
-	width, height        uint32
-	formats              []uint32
-	mu                   sync.Mutex
-	reqs                 []reqKey
-	pools                map[uint32][]byte // pool id -> mapping
-	bufs                 map[uint32][]byte // wl_buffer id -> its memory
-	frameBuf             map[uint32]uint32
-	captures             int
+	srv                          *wireServer
+	srcMgr, copyMgr, shm         boundObject
+	width, height                uint32
+	formats                      []uint32
+	mu                           sync.Mutex
+	reqs                         []reqKey
+	pools                        map[uint32][]byte // pool id -> mapping
+	bufs                         map[uint32][]byte // wl_buffer id -> its memory
+	frameBuf                     map[uint32]uint32
+	captures                     int
+	sourceTarget, sessionOptions uint32
 
 	// Object ids the client created, to recognize their requests.
 	sources, sessions, frames []uint32
@@ -179,11 +180,13 @@ func (cs *captureServer) handle(obj uint32, op uint16, body []byte) {
 	case obj == cs.srcMgr.id && op == 0 && cs.srcMgr.id != 0: // create_source(new_id, handle)
 		cs.mu.Lock()
 		cs.sources = append(cs.sources, u(0))
+		cs.sourceTarget = u(1)
 		cs.mu.Unlock()
 	case obj == cs.copyMgr.id && op == 0 && cs.copyMgr.id != 0: // create_session(new_id, source, options)
 		id := u(0)
 		cs.mu.Lock()
 		cs.sessions = append(cs.sessions, id)
+		cs.sessionOptions = u(2)
 		cs.nSessions++
 		fn, n := cs.onSession, cs.nSessions
 		cs.mu.Unlock()

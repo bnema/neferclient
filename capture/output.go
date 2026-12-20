@@ -36,6 +36,7 @@ func NewOutputCapturer(c *neferclient.Conn, h neferclient.Handler) (*OutputCaptu
 // [neferclient.Output.Global]) into dst, growing dst.Pix only when it is too
 // small. The capture does not include the cursor. An unknown or not yet
 // described output returns [ErrGone] without sending a capture request.
+// Capture dispatches pending connection events before resolving the output.
 // Capture returns [ErrDenied] on refusal, [ErrStopped] when an active session
 // stops while the output is still present, [ErrUnsupported] when no usable
 // shm format is offered, and ctx.Err() when ctx ends first. Transport and
@@ -48,6 +49,9 @@ func (cp *OutputCapturer) Capture(ctx context.Context, global uint32, dst *Frame
 	}
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if err := s.c.Dispatch(s.h); err != nil {
+		return step("dispatch", err)
 	}
 	return s.capture(ctx, dst, func() (*extimagecapturesource.ExtImageCaptureSource, error) {
 		output := s.c.OutputProxy(global)

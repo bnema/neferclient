@@ -32,7 +32,7 @@ func newOutputCap(t *testing.T, w, h uint32) (*neferclient.Conn, *captureServer,
 }
 
 func TestOutputCaptureReady(t *testing.T) {
-	_, cs, cp := newOutputCap(t, 5, 3)
+	c, cs, cp := newOutputCap(t, 5, 3)
 	var dst capture.Frame
 	require.NoError(t, cp.Capture(capCtx(t), captureOutputGlobal, &dst))
 	require.Equal(t, 5, dst.Width)
@@ -44,6 +44,11 @@ func TestOutputCaptureReady(t *testing.T) {
 		require.Equal(t, pattern(i), b, "byte %d", i)
 	}
 	require.Equal(t, 1, cs.count(cs.srcMgr.id, 0), "create_source")
+	cs.mu.Lock()
+	target, options := cs.sourceTarget, cs.sessionOptions
+	cs.mu.Unlock()
+	require.Equal(t, c.OutputProxy(captureOutputGlobal).ID(), target)
+	require.Zero(t, options, "no cursor")
 }
 
 func TestOutputCaptureStopped(t *testing.T) {
@@ -75,6 +80,18 @@ func TestOutputCaptureUnknownGlobal(t *testing.T) {
 	c, cs, cp := newOutputCap(t, 2, 2)
 	var dst capture.Frame
 	require.ErrorIs(t, cp.Capture(capCtx(t), 999, &dst), capture.ErrGone)
+	require.NoError(t, c.Roundtrip())
+	require.Zero(t, cs.count(cs.srcMgr.id, 0))
+	require.Zero(t, cs.count(cs.copyMgr.id, 0))
+}
+
+func TestOutputCaptureQueuedRemoval(t *testing.T) {
+	c, cs, cp := newOutputCap(t, 2, 2)
+	cs.srv.remove(captureOutputGlobal)
+	require.NoError(t, c.Roundtrip())
+	require.NotNil(t, c.OutputProxy(captureOutputGlobal), "removal is still queued")
+	var dst capture.Frame
+	require.ErrorIs(t, cp.Capture(capCtx(t), captureOutputGlobal, &dst), capture.ErrGone)
 	require.NoError(t, c.Roundtrip())
 	require.Zero(t, cs.count(cs.srcMgr.id, 0))
 	require.Zero(t, cs.count(cs.copyMgr.id, 0))

@@ -1,14 +1,14 @@
-# Toplevel capture
+# Toplevel and output capture
 
-The `bnema.dev/neferclient/capture` package lists foreign toplevels and captures one of them into a caller-owned buffer. The source is a single window, so layer-shell surfaces drawn over it (a pill, an overlay) are not in the image.
+The `bnema.dev/neferclient/capture` package lists foreign toplevels and captures a single window or a whole output into a caller-owned buffer. A toplevel capture excludes layer-shell surfaces drawn over the window; output capture shows the output scene, subject to compositor omissions. Neither includes the cursor.
 
-It uses `ext_foreign_toplevel_list_v1`, `ext_foreign_toplevel_image_capture_source_manager_v1`, `ext_image_copy_capture_manager_v1` and `wl_shm`. A frame is one shm copy, without the cursor.
+Listing uses `ext_foreign_toplevel_list_v1`. Toplevel capture uses `ext_foreign_toplevel_image_capture_source_manager_v1`; whole-output capture uses `ext_output_image_capture_source_manager_v1`. Both use `ext_image_copy_capture_manager_v1` and `wl_shm` for the frame copy.
 
 ## Scope
 
 - Listing: toplevel `ID`, `Identifier`, `AppID` and `Title`, from `Lister.Toplevels()`.
-- Capture: one frame of one toplevel into a `Frame`, as `argb8888` or `xrgb8888`.
-- Not provided: continuous capture, DMA-BUF, cursor capture, output capture, virtual input, any allowlist or session policy.
+- Capture: one frame of a toplevel or output into a `Frame`, as `argb8888` or `xrgb8888`.
+- Not provided: continuous capture, DMA-BUF, cursor capture, virtual input, any allowlist or session policy.
 
 Authorization belongs to the compositor. A refusal comes back as `ErrDenied`.
 
@@ -19,8 +19,8 @@ Compared with what a NeferWL control socket already offers (headless sessions, a
 | Need | Control socket | neferclient | Decision |
 |---|---|---|---|
 | Inject keys, text, pointer | Yes: `inject` (key, type, pointer, swipe), gated by capabilities (NV-05) | no | **Omitted.** `virtualkeyboard` and `wlrvirtualpointer` exist in the bindings, but a client built on them would duplicate control input and, on NeferWL, bypass the NV-05 grants. Revisit for non-NeferWL compositors only. |
-| Capture a whole output | Yes: `shot` (PNG of the presented scene, selected by output name) | no | **Omitted**, redundant. |
-| Capture one window without overlays | No: `shot` only selects an output | no | **Added**: this package. |
+| Capture a whole output | Yes: `shot` (PNG of the presented scene, selected by output name) | `NewOutputCapturer` | Supports a reusable shm frame selected by output global. |
+| Capture one window without overlays | No: `shot` only selects an output | `NewCapturer` | Supports capture of a single foreign toplevel. |
 | Target a window for input | `do --target mark:NAME` only | n/a | Out of scope (session policy). |
 
 Evidence: `internal/adapters/control/control.go` (ops `do`, `inject`, `shot`; `target must be mark:NAME`) and `shot.go` (`Output` is the only selector) in neferwl.
@@ -33,9 +33,9 @@ The program that calls `Capture` must therefore be listed there. **NeferVox must
 
 ## Usage
 
-Everything runs on the connection's owner goroutine, like the rest of neferclient. `Capture` dispatches the connection's events while it waits, and hands them to the `Handler` you pass to `NewCapturer` (nil discards them).
+Everything runs on the connection's owner goroutine, like the rest of neferclient. `Capture` dispatches the connection's events while it waits, and hands them to the `Handler` you pass to `NewCapturer` or `NewOutputCapturer` (nil discards them).
 
-`Capture` also calls `Lister.Dispatch`, which replaces the slice `Lister.Toplevels()` returned. Keep the `Toplevel` values you need (they are copies), not the slice: do not range over an old `Toplevels()` result across a `Capture` call.
+Toplevel `Capture` also calls `Lister.Dispatch`, which replaces the slice `Lister.Toplevels()` returned. Keep the `Toplevel` values you need (they are copies), not the slice: do not range over an old `Toplevels()` result across a `Capture` call.
 
 ```go
 conn, err := neferclient.Connect(ctx, "")
@@ -92,14 +92,31 @@ for range 10 {
 }
 ```
 
+For whole-output capture, take the `Global` of an output from `conn.Outputs()` and pass it to `Capture`. The output capturer applies a bounded batch of pending connection events before resolving the global.
+
+```go
+outputCapturer, err := capture.NewOutputCapturer(conn, nil)
+if err != nil {
+	return fmt.Errorf("output capturer: %w", err)
+}
+defer outputCapturer.Close()
+
+var frame capture.Frame
+if err := outputCapturer.Capture(ctx, global, &frame); err != nil {
+	return err
+}
+use(frame.Pix, frame.Width, frame.Height, frame.Stride, frame.Format)
+```
+
 ### Errors
 
 | Error | Meaning |
 |---|---|
 | `ErrUnsupported` | A required global is missing (also matches `*neferclient.CapabilityError`), or the compositor offers no `argb8888`/`xrgb8888` shm format. |
-| `ErrDenied` | The compositor refused: the session was stopped before a frame while the toplevel is alive, or the frame failed for an unknown reason, or after two `buffer_constraints` failures. |
-| `ErrGone` | The toplevel is closed or the handle is stale, including a session or frame stopped because it closed. No request is sent for a stale handle. |
-| `ErrStopped` | The capture session was stopped while the toplevel is still alive. |
+| `ErrDenied` | The compositor refused: the session was stopped before constraints while the source is available, or the frame failed for an unknown reason, or after two `buffer_constraints` failures. |
+| `ErrGone` | The toplevel or output is unavailable, including when removal stops a session or frame. No capture request is sent for an unknown source. |
+| `ErrStopped` | The capture session was stopped while the source is still available. |
+| `neferclient.ErrClosed` | The capturer is closed. |
 | `ctx.Err()` | `ctx` ended first. The source, session and frame are destroyed. |
 
 Transport and binding errors are wrapped with the failing step (`capture: create session: ...`) and keep their cause for `errors.Is` and `errors.As`; always match the sentinels with `errors.Is`.
@@ -108,7 +125,7 @@ A `buffer_constraints` failure is retried once, at once, with the latest constra
 
 ### Allocations
 
-The shm buffer is reused while the toplevel keeps its size and format, and `Frame.Pix` is reused when it is large enough. A same-size capture still allocates a small constant number of objects (12 measured: the source, session and frame proxies of the generated bindings, and wlturbo's entries for destroyed objects), independent of the image size. `TestAllocCaptureSteady` guards that.
+The shm buffer is reused while the source keeps its size and format, and `Frame.Pix` is reused when it is large enough. A same-size capture still allocates a small constant number of objects (12 measured: the source, session and frame proxies of the generated bindings, and wlturbo's entries for destroyed objects), independent of the image size. `TestAllocCaptureSteady` and `TestAllocOutputCapture` guard that.
 
 ## Tests
 

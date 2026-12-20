@@ -15,7 +15,7 @@ var (
 	// unknown reason while the source was still valid.
 	ErrDenied = errors.New("capture: denied")
 	// ErrGone reports a closed or unknown toplevel, or an unavailable output.
-	ErrGone = errors.New("capture: toplevel gone")
+	ErrGone = errors.New("capture: source gone")
 	// ErrStopped reports a capture session the compositor stopped.
 	ErrStopped = errors.New("capture: session stopped")
 )
