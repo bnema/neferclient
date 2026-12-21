@@ -3,7 +3,7 @@ module bnema.dev/neferclient/examples
 go 1.27
 
 require (
-	bnema.dev/neferclient v0.8.0
+	bnema.dev/neferclient v0.9.0
 	bnema.dev/nefergui v0.18.5
 )
 
