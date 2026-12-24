@@ -1,5 +1,8 @@
 # neferclient
 
+> [!IMPORTANT]
+> **Deprecated: use [`bnema.dev/libnefer/wayland`](https://git.bnema.dev/libnefer).** The Wayland client is `bnema.dev/libnefer/wayland`. Its former `gui` package is `bnema.dev/libnefer/gui/host`. This module gets no more changes; its published versions stay available.
+
 A Wayland client toolkit library for Go: connection, outputs, surface roles, seat and DMA-BUF presentation. It does not render and holds no application policy. No cgo required.
 
 > [!WARNING]

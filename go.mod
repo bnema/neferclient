@@ -1,3 +1,4 @@
+// Deprecated: use bnema.dev/libnefer/wayland.
 module bnema.dev/neferclient
 
 go 1.27
